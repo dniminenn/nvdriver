@@ -1,4 +1,4 @@
-//! Experimental SM86 clear payload for the private GA106 allocation-clear channel.
+//! Experimental SM86 clear payload for the private GA102/GA106 allocation-clear channel.
 //! QMD3 fields follow NVIDIA clc7c0qmd.h at open-gpu-doc 9fdf5c406200.
 //! CUDA 580/620 launch captures establish version 3, register rounding and SM
 //! partition defaults. Extra instruction/constant invalidation and a system

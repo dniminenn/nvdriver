@@ -76,12 +76,43 @@ fn disabled_and_small_buffers_preserve_old_allocator() {
  }
 }
 '''
+SCOPE_FIXTURE=r"""
+#![allow(dead_code)]
+mod nv_rs_core { pub mod gpu { pub mod chip_arch {
+ #[derive(Clone,Copy,PartialEq)] pub enum ArchFamily { Ampere, Other }
+}}}
+use nv_rs_core::gpu::chip_arch::ArchFamily;
+#[derive(Clone,Copy)] struct Profile { family:ArchFamily,boot42_impl:u32 }
+struct BootId { profile:Option<Profile> }
+impl BootId { fn profile(&self)->Option<Profile>{self.profile} }
+struct Ga10xGpu { gmc:bool, boot:BootId }
+impl Ga10xGpu { fn gmc(&self)->bool{self.gmc} fn boot_id(&self)->&BootId{&self.boot} }
+@SUPPORTED@
+#[test]
+fn only_ga102_ga106_without_gmc() {
+ for family in [ArchFamily::Ampere,ArchFamily::Other] {
+  for implementation in 0..9 {
+   for gmc in [false,true] {
+    let g=Ga10xGpu{gmc,boot:BootId{profile:Some(Profile{family,boot42_impl:implementation})}};
+    assert_eq!(supported(&g),family==ArchFamily::Ampere && !gmc && [2,6].contains(&implementation));
+   }
+  }
+ }
+ assert!(!supported(&Ga10xGpu{gmc:false,boot:BootId{profile:None}}));
+}
+"""
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--rustc',default='rustc');a=p.parse_args()
  root=Path(__file__).resolve().parents[1]
- body=extract_item((root/'src/nvidia/kernel/ga10x_clear.rs').read_text(),r'^pub\(crate\) fn alloc_boot\(')
+ production=(root/'src/nvidia/kernel/ga10x_clear.rs').read_text()
+ body=extract_item(production,r'^pub\(crate\) fn alloc_boot\(')
+ supported=extract_item(production,r'^pub\(crate\) fn supported\(')
  with tempfile.TemporaryDirectory() as t:
   src=Path(t)/'boot_clear.rs';binary=Path(t)/'boot_clear_tests';src.write_text(FIXTURE.replace('@ALLOC@',body))
+  subprocess.run([a.rustc,'--edition=2021','--test','-Dwarnings',str(src),'-o',str(binary)],check=True,timeout=60)
+  subprocess.run([str(binary)],check=True,timeout=10)
+  src.write_text(SCOPE_FIXTURE.replace('@SUPPORTED@',supported))
   subprocess.run([a.rustc,'--edition=2021','--test','-Dwarnings',str(src),'-o',str(binary)],check=True,timeout=60)
   subprocess.run([str(binary)],check=True,timeout=10)
 if __name__=='__main__':main()

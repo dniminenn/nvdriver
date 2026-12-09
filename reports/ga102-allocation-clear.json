@@ -1,0 +1,1557 @@
+{
+  "evidence_stage": "replacement hardware and ordinary stock userspace benchmarks",
+  "date": "2026-12-09",
+  "base_commit": "f49f6f2b968f45b8c881055f7a7f41b1897ea7cb",
+  "hardware": {
+    "gpu": "RTX 3080 10 GiB LHR",
+    "chip": "GA102",
+    "pci_id": "10de:2216",
+    "bar1_gib": 16,
+    "kernel": "7.3.6-arch1-2"
+  },
+  "candidate": {
+    "firmware_and_userspace": "580.178.04",
+    "module_sha256": "3aff873f3322215fc3efe92269b731f91e1f09bf6116567393226bdf07d8e899",
+    "source_change": "supported(): Ampere implementation 2 or 6 instead of 6 only; payload and scheduling unchanged"
+  },
+  "baseline": {
+    "firmware_and_userspace": "620.85.02",
+    "pr1173_module_sha256": "d0a73c8faaa424040536d5667d8099426d2ffd86d58f2056b8f5904783d144b9"
+  },
+  "order": [
+    "stock-A1",
+    "pr1173-alloc",
+    "part2-B1",
+    "part2-B2",
+    "stock-A2"
+  ],
+  "allocation_runs": {
+    "stock-A1": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": false,
+      "dirty_cycle_ms": 4.23135085,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.18906,
+          "free_ms": 0.189422,
+          "alloc_free_ms": 0.378482,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.098648,
+          "free_ms": 0.210582,
+          "alloc_free_ms": 2.30923,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.105195,
+          "free_ms": 0.205646,
+          "alloc_free_ms": 2.310841,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.102211,
+          "free_ms": 0.213809,
+          "alloc_free_ms": 2.31602,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.105162,
+          "free_ms": 0.198652,
+          "alloc_free_ms": 2.303814,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.105244,
+          "free_ms": 0.222804,
+          "alloc_free_ms": 2.328048,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.107148,
+          "free_ms": 0.198718,
+          "alloc_free_ms": 2.305866,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 2.105162,
+        "free_ms": 0.205646,
+        "alloc_free_ms": 2.30923
+      }
+    },
+    "pr1173-alloc": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": true,
+      "dirty_cycle_ms": 38.194179000000005,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 38.974965,
+          "free_ms": 0.066975,
+          "alloc_free_ms": 39.04194,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 38.671485,
+          "free_ms": 0.070108,
+          "alloc_free_ms": 38.741593,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 37.89798,
+          "free_ms": 0.079846,
+          "alloc_free_ms": 37.977826,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 38.527377,
+          "free_ms": 0.060976,
+          "alloc_free_ms": 38.588353,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 37.577869,
+          "free_ms": 0.059385,
+          "alloc_free_ms": 37.637254,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 38.02853,
+          "free_ms": 0.057908,
+          "alloc_free_ms": 38.086438,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 37.594973,
+          "free_ms": 0.059228,
+          "alloc_free_ms": 37.654201,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 38.02853,
+        "free_ms": 0.060976,
+        "alloc_free_ms": 38.086438
+      }
+    },
+    "part2-B1": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": true,
+      "dirty_cycle_ms": 0.9757600500000001,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.54062,
+          "free_ms": 0.064332,
+          "alloc_free_ms": 0.604952,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.521335,
+          "free_ms": 0.065938,
+          "alloc_free_ms": 0.587273,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511137,
+          "free_ms": 0.06411,
+          "alloc_free_ms": 0.575247,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.512962,
+          "free_ms": 0.064219,
+          "alloc_free_ms": 0.577181,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511274,
+          "free_ms": 0.061718,
+          "alloc_free_ms": 0.572992,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.512604,
+          "free_ms": 0.06149,
+          "alloc_free_ms": 0.574094,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.526516,
+          "free_ms": 0.057117,
+          "alloc_free_ms": 0.583633,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.512962,
+        "free_ms": 0.06411,
+        "alloc_free_ms": 0.577181
+      }
+    },
+    "part2-B2": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": true,
+      "dirty_cycle_ms": 0.97818195,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.521601,
+          "free_ms": 0.061424,
+          "alloc_free_ms": 0.583025,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.513204,
+          "free_ms": 0.07604,
+          "alloc_free_ms": 0.589244,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511856,
+          "free_ms": 0.059571,
+          "alloc_free_ms": 0.571427,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511046,
+          "free_ms": 0.057369,
+          "alloc_free_ms": 0.568415,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511158,
+          "free_ms": 0.056054,
+          "alloc_free_ms": 0.567212,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.511221,
+          "free_ms": 0.064785,
+          "alloc_free_ms": 0.576006,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.516733,
+          "free_ms": 0.057084,
+          "alloc_free_ms": 0.573817,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.511856,
+        "free_ms": 0.059571,
+        "alloc_free_ms": 0.573817
+      }
+    },
+    "stock-A2": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": false,
+      "dirty_cycle_ms": 4.2313237,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.160315,
+          "free_ms": 0.175509,
+          "alloc_free_ms": 0.335824,
+          "initial_zero": false
+        },
+        {
+          "alloc_ms": 2.101048,
+          "free_ms": 0.236797,
+          "alloc_free_ms": 2.337845,
+          "initial_zero": false
+        },
+        {
+          "alloc_ms": 2.104136,
+          "free_ms": 0.23043,
+          "alloc_free_ms": 2.334566,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.10412,
+          "free_ms": 0.201296,
+          "alloc_free_ms": 2.305416,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.105412,
+          "free_ms": 0.19743,
+          "alloc_free_ms": 2.302842,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.10632,
+          "free_ms": 0.197666,
+          "alloc_free_ms": 2.303986,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 2.109304,
+          "free_ms": 0.194386,
+          "alloc_free_ms": 2.30369,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 2.104136,
+        "free_ms": 0.197666,
+        "alloc_free_ms": 2.303986
+      }
+    }
+  },
+  "broad_suite": {
+    "ga102-stock-A1": {
+      "torch": "2.13.0+cu130",
+      "cuda_runtime": "13.0",
+      "cuda_driver_api": 13050,
+      "passed": true,
+      "correctness": {
+        "fp32_max_abs_error": 1.9073486328125e-05,
+        "fp32_pass": true
+      },
+      "samples_per_case": 7,
+      "warmup_seconds": 8,
+      "measurements": {
+        "gemm_4096_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 4,
+          "ms_samples": [
+            6.713856220245361,
+            6.665215969085693,
+            6.666200160980225,
+            6.666751861572266,
+            6.664703845977783,
+            6.663936138153076,
+            6.665431976318359
+          ],
+          "median_ms": 6.665431976318359,
+          "min_ms": 6.663936138153076,
+          "max_ms": 6.713856220245361,
+          "sensors": {
+            "temperature_c": 41,
+            "power_mw": 318545,
+            "graphics_mhz": 1605,
+            "sm_mhz": 1605,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.619661855421736
+        },
+        "gemm_4096_tf32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 7,
+          "ms_samples": [
+            4.574793134416852,
+            4.572722298758371,
+            4.572598593575614,
+            4.568649019513812,
+            4.572013854980469,
+            4.572598593575614,
+            4.5685029711042136
+          ],
+          "median_ms": 4.572598593575614,
+          "min_ms": 4.5685029711042136,
+          "max_ms": 4.574793134416852,
+          "sensors": {
+            "temperature_c": 41,
+            "power_mw": 309913,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 30.057078192933506
+        },
+        "gemm_4096_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.2709956535926232,
+            2.287992624136118,
+            2.2882461547851562,
+            2.28895510160006,
+            2.288876313429612,
+            2.288556319016677,
+            2.2877735724815955
+          ],
+          "median_ms": 2.2882461547851562,
+          "min_ms": 2.2709956535926232,
+          "max_ms": 2.28895510160006,
+          "sensors": {
+            "temperature_c": 41,
+            "power_mw": 309030,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 60.06301078430268
+        },
+        "gemm_4096_bf16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.2656245598426232,
+            2.284701567429763,
+            2.2878523606520433,
+            2.275406764103816,
+            2.2716209705059347,
+            2.269735336303711,
+            2.2706018594595103
+          ],
+          "median_ms": 2.2716209705059347,
+          "min_ms": 2.2656245598426232,
+          "max_ms": 2.2878523606520433,
+          "sensors": {
+            "temperature_c": 40,
+            "power_mw": 296994,
+            "graphics_mhz": 1890,
+            "sm_mhz": 1890,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 60.502590553823616
+        },
+        "gemm_8192_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 1,
+          "ms_samples": [
+            52.918270111083984,
+            52.7902717590332,
+            52.324256896972656,
+            52.26700973510742,
+            52.96332931518555,
+            52.7902717590332,
+            52.955135345458984
+          ],
+          "median_ms": 52.7902717590332,
+          "min_ms": 52.26700973510742,
+          "max_ms": 52.96332931518555,
+          "sensors": {
+            "temperature_c": 41,
+            "power_mw": 306211,
+            "graphics_mhz": 1560,
+            "sm_mhz": 1560,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.827921341167507
+        },
+        "gemm_8192_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 2,
+          "ms_samples": [
+            17.64289665222168,
+            17.635839462280273,
+            17.625600814819336,
+            17.63319969177246,
+            17.630720138549805,
+            17.50476837158203,
+            17.482223510742188
+          ],
+          "median_ms": 17.630720138549805,
+          "min_ms": 17.482223510742188,
+          "max_ms": 17.64289665222168,
+          "sensors": {
+            "temperature_c": 41,
+            "power_mw": 311040,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 62.36339860967466
+        },
+        "vram_copy_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 38,
+          "ms_samples": [
+            0.791336410924008,
+            0.7915789453606856,
+            0.7919292449951172,
+            0.7864547528718647,
+            0.791336410924008,
+            0.7920101065384714,
+            0.7916328530562552
+          ],
+          "median_ms": 0.7915789453606856,
+          "min_ms": 0.7864547528718647,
+          "max_ms": 0.7920101065384714,
+          "sensors": {
+            "temperature_c": 37,
+            "power_mw": 294279,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 678.2278825712993
+        },
+        "vram_add_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 26,
+          "ms_samples": [
+            1.1791692146888146,
+            1.1800418266883264,
+            1.1801994030292218,
+            1.1795298502995417,
+            1.1796873532808745,
+            1.1728738638070912,
+            1.1798843237069936
+          ],
+          "median_ms": 1.1796873532808745,
+          "min_ms": 1.1728738638070912,
+          "max_ms": 1.1801994030292218,
+          "sensors": {
+            "temperature_c": 36,
+            "power_mw": 275854,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 682.6438935369877
+        },
+        "h2d_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.321626663208008,
+            5.3457387288411455,
+            5.323818524678548,
+            5.3213545481363935,
+            5.343605041503906,
+            5.306111971537272,
+            5.311087926228841
+          ],
+          "median_ms": 5.321626663208008,
+          "min_ms": 5.306111971537272,
+          "max_ms": 5.3457387288411455,
+          "sensors": {
+            "temperature_c": 31,
+            "power_mw": 215446,
+            "graphics_mhz": 1920,
+            "sm_mhz": 1920,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 25.221184516369334
+        },
+        "d2h_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.105114618937175,
+            5.102410634358724,
+            5.130938529968262,
+            5.116501490275065,
+            5.10645325978597,
+            5.139616012573242,
+            5.133557319641113
+          ],
+          "median_ms": 5.116501490275065,
+          "min_ms": 5.102410634358724,
+          "max_ms": 5.139616012573242,
+          "sensors": {
+            "temperature_c": 31,
+            "power_mw": 159407,
+            "graphics_mhz": 1920,
+            "sm_mhz": 1920,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 26.232324617731013
+        },
+        "h2d_pageable_64MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 7,
+          "ms_samples": [
+            4.861627306256976,
+            4.707912990025112,
+            4.735437665666852,
+            4.74767085484096,
+            4.62505122593471,
+            4.578272138323102,
+            4.566084453037807
+          ],
+          "median_ms": 4.707912990025112,
+          "min_ms": 4.566084453037807,
+          "max_ms": 4.861627306256976,
+          "sensors": {
+            "temperature_c": 31,
+            "power_mw": 138006,
+            "graphics_mhz": 1920,
+            "sm_mhz": 1920,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 14.25448264277332
+        },
+        "launch_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 3.560705,
+          "samples": [
+            3.939318,
+            3.696361,
+            3.560705,
+            3.605124,
+            3.4835540000000003,
+            3.436672,
+            3.424255
+          ],
+          "iterations_per_sample": 1000
+        },
+        "graph_replay_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 1.812187,
+          "samples": [
+            1.821784,
+            1.7847739999999999,
+            1.8110650000000001,
+            1.812187,
+            1.729799,
+            1.981098,
+            1.924485
+          ],
+          "iterations_per_sample": 1000
+        },
+        "driver_alloc_free_1MiB": {
+          "unit": "us/op",
+          "median_value": 2.6201999999999996,
+          "samples": [
+            2.7761,
+            2.659,
+            2.6513,
+            2.61015,
+            2.6201999999999996,
+            2.6013,
+            2.6133
+          ],
+          "iterations_per_sample": 20
+        }
+      },
+      "sensors_before": {
+        "temperature_c": 28,
+        "power_mw": 102642,
+        "graphics_mhz": 1920,
+        "sm_mhz": 1920,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_after_warmup": {
+        "temperature_c": 41,
+        "power_mw": 318899,
+        "graphics_mhz": 1875,
+        "sm_mhz": 1875,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_end": {
+        "temperature_c": 31,
+        "power_mw": 128813,
+        "graphics_mhz": 1920,
+        "sm_mhz": 1920,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      }
+    },
+    "ga102-part2-B1": {
+      "torch": "2.13.0+cu130",
+      "cuda_runtime": "13.0",
+      "cuda_driver_api": 13000,
+      "passed": true,
+      "correctness": {
+        "fp32_max_abs_error": 1.9073486328125e-05,
+        "fp32_pass": true
+      },
+      "samples_per_case": 7,
+      "warmup_seconds": 8,
+      "measurements": {
+        "gemm_4096_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 5,
+          "ms_samples": [
+            6.72911376953125,
+            6.726656341552735,
+            6.727680206298828,
+            6.685081481933594,
+            6.667046356201172,
+            6.666035461425781,
+            6.6654205322265625
+          ],
+          "median_ms": 6.685081481933594,
+          "min_ms": 6.6654205322265625,
+          "max_ms": 6.72911376953125,
+          "sensors": {
+            "temperature_c": 44,
+            "power_mw": 318798,
+            "graphics_mhz": 1605,
+            "sm_mhz": 1740,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.559054342632656
+        },
+        "gemm_4096_tf32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 7,
+          "ms_samples": [
+            4.60405022757394,
+            4.604470934186663,
+            4.608877454485212,
+            4.605220794677734,
+            4.608877454485212,
+            4.606537410191128,
+            4.608461652483259
+          ],
+          "median_ms": 4.606537410191128,
+          "min_ms": 4.60405022757394,
+          "max_ms": 4.608877454485212,
+          "sensors": {
+            "temperature_c": 43,
+            "power_mw": 309603,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 29.835631675961487
+        },
+        "gemm_4096_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.28627689068134,
+            2.296359428992638,
+            2.2913181598369894,
+            2.2880097902738132,
+            2.28896243755634,
+            2.288797525259165,
+            2.291251696073092
+          ],
+          "median_ms": 2.28896243755634,
+          "min_ms": 2.28627689068134,
+          "max_ms": 2.296359428992638,
+          "sensors": {
+            "temperature_c": 44,
+            "power_mw": 306495,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 60.04421532523165
+        },
+        "gemm_4096_bf16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.2785477271446815,
+            2.2806842510516825,
+            2.2791260939378004,
+            2.2800540924072266,
+            2.2805907909686747,
+            2.278560051551232,
+            2.2786363454965444
+          ],
+          "median_ms": 2.2791260939378004,
+          "min_ms": 2.2785477271446815,
+          "max_ms": 2.2806842510516825,
+          "sensors": {
+            "temperature_c": 43,
+            "power_mw": 292858,
+            "graphics_mhz": 1890,
+            "sm_mhz": 1890,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 60.303356553009934
+        },
+        "gemm_8192_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 1,
+          "ms_samples": [
+            52.915199279785156,
+            52.957054138183594,
+            52.838401794433594,
+            53.150718688964844,
+            53.903358459472656,
+            53.095359802246094,
+            52.9090576171875
+          ],
+          "median_ms": 52.957054138183594,
+          "min_ms": 52.838401794433594,
+          "max_ms": 53.903358459472656,
+          "sensors": {
+            "temperature_c": 43,
+            "power_mw": 306419,
+            "graphics_mhz": 1530,
+            "sm_mhz": 1530,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.762326108755733
+        },
+        "gemm_8192_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 2,
+          "ms_samples": [
+            17.639039993286133,
+            17.628671646118164,
+            17.62508773803711,
+            17.625696182250977,
+            17.62713623046875,
+            17.626144409179688,
+            17.540607452392578
+          ],
+          "median_ms": 17.626144409179688,
+          "min_ms": 17.540607452392578,
+          "max_ms": 17.639039993286133,
+          "sensors": {
+            "temperature_c": 44,
+            "power_mw": 312816,
+            "graphics_mhz": 1860,
+            "sm_mhz": 1860,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 62.379588085263556
+        },
+        "vram_copy_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 38,
+          "ms_samples": [
+            0.7821473573383532,
+            0.7819856844450298,
+            0.7821204034905684,
+            0.7828480068006014,
+            0.7822012650339227,
+            0.7820395921405993,
+            0.7823629379272461
+          ],
+          "median_ms": 0.7821473573383532,
+          "min_ms": 0.7819856844450298,
+          "max_ms": 0.7828480068006014,
+          "sensors": {
+            "temperature_c": 39,
+            "power_mw": 296799,
+            "graphics_mhz": 1890,
+            "sm_mhz": 1890,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 686.4063490887079
+        },
+        "vram_add_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 26,
+          "ms_samples": [
+            1.1655877186701848,
+            1.1659421187180738,
+            1.165863403907189,
+            1.165233245262733,
+            1.1656221243051381,
+            1.1663753802959735,
+            1.1660996950589693
+          ],
+          "median_ms": 1.165863403907189,
+          "min_ms": 1.165233245262733,
+          "max_ms": 1.1663753802959735,
+          "sensors": {
+            "temperature_c": 38,
+            "power_mw": 268788,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 690.7381819355127
+        },
+        "h2d_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.393978754679362,
+            5.33621342976888,
+            5.335168202718099,
+            5.377530415852864,
+            5.336426417032878,
+            5.334543863932292,
+            5.402975718180339
+          ],
+          "median_ms": 5.336426417032878,
+          "min_ms": 5.334543863932292,
+          "max_ms": 5.402975718180339,
+          "sensors": {
+            "temperature_c": 34,
+            "power_mw": 218402,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 25.151237459510742
+        },
+        "d2h_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.110287984212239,
+            5.15227731068929,
+            5.122735977172852,
+            5.135685284932454,
+            5.150351842244466,
+            5.117834726969401,
+            5.172250747680664
+          ],
+          "median_ms": 5.135685284932454,
+          "min_ms": 5.110287984212239,
+          "max_ms": 5.172250747680664,
+          "sensors": {
+            "temperature_c": 33,
+            "power_mw": 160537,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 26.13433661789602
+        },
+        "h2d_pageable_64MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            4.705029487609863,
+            4.711536089579265,
+            4.693946520487468,
+            4.837216059366862,
+            4.715285301208496,
+            4.64630921681722,
+            4.876058578491211
+          ],
+          "median_ms": 4.711536089579265,
+          "min_ms": 4.64630921681722,
+          "max_ms": 4.876058578491211,
+          "sensors": {
+            "temperature_c": 33,
+            "power_mw": 128921,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 14.243521162541441
+        },
+        "launch_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 3.876326,
+          "samples": [
+            3.918101,
+            4.176176000000001,
+            3.812461,
+            3.876326,
+            3.827665,
+            3.9687840000000003,
+            3.712757
+          ],
+          "iterations_per_sample": 1000
+        },
+        "graph_replay_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 2.038264,
+          "samples": [
+            2.262572,
+            1.9907739999999998,
+            1.988277,
+            2.038264,
+            2.1881779999999997,
+            2.101422,
+            2.007386
+          ],
+          "iterations_per_sample": 1000
+        },
+        "driver_alloc_free_1MiB": {
+          "unit": "us/op",
+          "median_value": 2.93385,
+          "samples": [
+            3.0299,
+            2.9417,
+            3.2481999999999998,
+            2.93385,
+            2.91395,
+            2.92785,
+            2.9204
+          ],
+          "iterations_per_sample": 20
+        }
+      },
+      "sensors_before": {
+        "temperature_c": 30,
+        "power_mw": 89561,
+        "graphics_mhz": 1785,
+        "sm_mhz": 1785,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_after_warmup": {
+        "temperature_c": 44,
+        "power_mw": 318029,
+        "graphics_mhz": 1860,
+        "sm_mhz": 1860,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_end": {
+        "temperature_c": 33,
+        "power_mw": 128921,
+        "graphics_mhz": 1905,
+        "sm_mhz": 1905,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      }
+    },
+    "ga102-stock-A2": {
+      "torch": "2.13.0+cu130",
+      "cuda_runtime": "13.0",
+      "cuda_driver_api": 13050,
+      "passed": true,
+      "correctness": {
+        "fp32_max_abs_error": 1.9073486328125e-05,
+        "fp32_pass": true
+      },
+      "samples_per_case": 7,
+      "warmup_seconds": 8,
+      "measurements": {
+        "gemm_4096_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 4,
+          "ms_samples": [
+            6.82700777053833,
+            6.792664051055908,
+            6.797056198120117,
+            6.796288013458252,
+            6.795008182525635,
+            6.772223949432373,
+            6.740479946136475
+          ],
+          "median_ms": 6.795008182525635,
+          "min_ms": 6.740479946136475,
+          "max_ms": 6.82700777053833,
+          "sensors": {
+            "temperature_c": 48,
+            "power_mw": 318571,
+            "graphics_mhz": 1590,
+            "sm_mhz": 1590,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.226458862175402
+        },
+        "gemm_4096_tf32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            4.627626736958821,
+            4.609493255615234,
+            4.603391965230306,
+            4.604037284851074,
+            4.608682632446289,
+            4.608720143636067,
+            4.60697587331136
+          ],
+          "median_ms": 4.608682632446289,
+          "min_ms": 4.603391965230306,
+          "max_ms": 4.627626736958821,
+          "sensors": {
+            "temperature_c": 48,
+            "power_mw": 310853,
+            "graphics_mhz": 1860,
+            "sm_mhz": 1860,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 29.82174396310023
+        },
+        "gemm_4096_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.3005291865422177,
+            2.305890450110802,
+            2.305575444148137,
+            2.3068357614370494,
+            2.3067569732666016,
+            2.3061268146221456,
+            2.305890450110802
+          ],
+          "median_ms": 2.305890450110802,
+          "min_ms": 2.3005291865422177,
+          "max_ms": 2.3068357614370494,
+          "sensors": {
+            "temperature_c": 48,
+            "power_mw": 308277,
+            "graphics_mhz": 1860,
+            "sm_mhz": 1860,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 59.60341848217283
+        },
+        "gemm_4096_bf16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 13,
+          "ms_samples": [
+            2.2780086810772238,
+            2.2931273533747745,
+            2.296595646784856,
+            2.28895510160006,
+            2.290530424851638,
+            2.2884825192964993,
+            2.288718737088717
+          ],
+          "median_ms": 2.28895510160006,
+          "min_ms": 2.2780086810772238,
+          "max_ms": 2.296595646784856,
+          "sensors": {
+            "temperature_c": 47,
+            "power_mw": 295241,
+            "graphics_mhz": 1875,
+            "sm_mhz": 1875,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 60.044407763142814
+        },
+        "gemm_8192_fp32": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 1,
+          "ms_samples": [
+            52.764671325683594,
+            52.89267349243164,
+            53.12211227416992,
+            53.169151306152344,
+            53.943294525146484,
+            54.16960144042969,
+            54.41740798950195
+          ],
+          "median_ms": 53.169151306152344,
+          "min_ms": 52.764671325683594,
+          "max_ms": 54.41740798950195,
+          "sensors": {
+            "temperature_c": 48,
+            "power_mw": 307514,
+            "graphics_mhz": 1515,
+            "sm_mhz": 1515,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 20.679503072090085
+        },
+        "gemm_8192_fp16": {
+          "unit": "TFLOP/s",
+          "iterations_per_sample": 2,
+          "ms_samples": [
+            17.68134307861328,
+            17.644031524658203,
+            17.63327980041504,
+            17.640960693359375,
+            17.63582420349121,
+            17.627599716186523,
+            17.6312313079834
+          ],
+          "median_ms": 17.63582420349121,
+          "min_ms": 17.627599716186523,
+          "max_ms": 17.68134307861328,
+          "sensors": {
+            "temperature_c": 49,
+            "power_mw": 311623,
+            "graphics_mhz": 1860,
+            "sm_mhz": 1860,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 62.345349731845204
+        },
+        "vram_copy_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 38,
+          "ms_samples": [
+            0.781662338658383,
+            0.7819856844450298,
+            0.7818240115517064,
+            0.7819587305972451,
+            0.7821414847122995,
+            0.7817701038561369,
+            0.7820934496427837
+          ],
+          "median_ms": 0.7819587305972451,
+          "min_ms": 0.781662338658383,
+          "max_ms": 0.7821414847122995,
+          "sensors": {
+            "temperature_c": 44,
+            "power_mw": 294506,
+            "graphics_mhz": 1890,
+            "sm_mhz": 1890,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 686.5719263597816
+        },
+        "vram_add_256MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 26,
+          "ms_samples": [
+            1.1650362748366137,
+            1.165508930499737,
+            1.1655445832472582,
+            1.1655975488516002,
+            1.1656590975247896,
+            1.1663359862107496,
+            1.1667692477886493
+          ],
+          "median_ms": 1.1655975488516002,
+          "min_ms": 1.1650362748366137,
+          "max_ms": 1.1667692477886493,
+          "sensors": {
+            "temperature_c": 42,
+            "power_mw": 275998,
+            "graphics_mhz": 1890,
+            "sm_mhz": 1890,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 690.8957287988676
+        },
+        "h2d_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.334261576334636,
+            5.356197357177734,
+            5.33892822265625,
+            5.389018376668294,
+            5.315744082132976,
+            5.326810518900554,
+            5.319813410441081
+          ],
+          "median_ms": 5.334261576334636,
+          "min_ms": 5.315744082132976,
+          "max_ms": 5.389018376668294,
+          "sensors": {
+            "temperature_c": 39,
+            "power_mw": 216222,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 25.161444762186907
+        },
+        "d2h_pinned_128MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            5.119344075520833,
+            5.105642636617024,
+            5.155898729960124,
+            5.11628786722819,
+            5.116581281026204,
+            5.12554136912028,
+            5.163920084635417
+          ],
+          "median_ms": 5.119344075520833,
+          "min_ms": 5.105642636617024,
+          "max_ms": 5.163920084635417,
+          "sensors": {
+            "temperature_c": 38,
+            "power_mw": 178373,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 26.217758763625383
+        },
+        "h2d_pageable_64MiB": {
+          "unit": "GB/s",
+          "iterations_per_sample": 6,
+          "ms_samples": [
+            4.8152265548706055,
+            4.80950927734375,
+            4.629706700642903,
+            4.664944012959798,
+            4.831066767374675,
+            4.727370580037435,
+            4.736714680989583
+          ],
+          "median_ms": 4.736714680989583,
+          "min_ms": 4.629706700642903,
+          "max_ms": 4.831066767374675,
+          "sensors": {
+            "temperature_c": 37,
+            "power_mw": 137829,
+            "graphics_mhz": 1905,
+            "sm_mhz": 1905,
+            "memory_mhz": 9251,
+            "power_limit_mw": 320000,
+            "pstate": 2
+          },
+          "median_value": 14.167807968112571
+        },
+        "launch_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 3.543625,
+          "samples": [
+            3.3687579999999997,
+            3.387348,
+            3.543625,
+            3.55286,
+            3.4428829999999997,
+            3.839979,
+            3.634481
+          ],
+          "iterations_per_sample": 1000
+        },
+        "graph_replay_add_1024_wall": {
+          "unit": "us/op",
+          "median_value": 1.860683,
+          "samples": [
+            1.885205,
+            1.8360820000000002,
+            1.944113,
+            1.96177,
+            1.860683,
+            1.789303,
+            1.799223
+          ],
+          "iterations_per_sample": 1000
+        },
+        "driver_alloc_free_1MiB": {
+          "unit": "us/op",
+          "median_value": 2.58055,
+          "samples": [
+            2.6887,
+            2.5942,
+            2.5867,
+            2.5216999999999996,
+            2.5199499999999997,
+            2.58055,
+            2.517
+          ],
+          "iterations_per_sample": 20
+        }
+      },
+      "sensors_before": {
+        "temperature_c": 35,
+        "power_mw": 102296,
+        "graphics_mhz": 1920,
+        "sm_mhz": 1920,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_after_warmup": {
+        "temperature_c": 49,
+        "power_mw": 317945,
+        "graphics_mhz": 1860,
+        "sm_mhz": 1860,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      },
+      "sensors_end": {
+        "temperature_c": 37,
+        "power_mw": 128917,
+        "graphics_mhz": 1905,
+        "sm_mhz": 1905,
+        "memory_mhz": 9251,
+        "power_limit_mw": 320000,
+        "pstate": 2
+      }
+    }
+  },
+  "boundary": {
+    "passed": true,
+    "bytes": 268435472,
+    "require_zero": true,
+    "dirty_cycle_ms": 0.9884508500000001,
+    "dirty_cycle_iterations": 20,
+    "samples": [
+      {
+        "alloc_ms": 0.553204,
+        "free_ms": 0.062011,
+        "alloc_free_ms": 0.615215,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.523875,
+        "free_ms": 0.064767,
+        "alloc_free_ms": 0.588642,
+        "initial_zero": true
+      }
+    ],
+    "median": {
+      "alloc_ms": 0.5385395,
+      "free_ms": 0.063389,
+      "alloc_free_ms": 0.6019285
+    }
+  },
+  "overlap": {
+    "passed": true,
+    "allocation_process_seconds": 0.3144232209888287,
+    "worker_running_after_allocation": true,
+    "worker": {
+      "passed": true,
+      "requested_seconds": 6.0,
+      "elapsed_seconds": 6.000135425,
+      "block_elapsed_ns": [
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000,
+        6000000000
+      ]
+    },
+    "allocation": {
+      "passed": true,
+      "mib": 16,
+      "require_zero": true,
+      "dirty_cycle_ms": 2.4716940999999997,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.243049,
+          "free_ms": 0.037801,
+          "alloc_free_ms": 0.28085,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.176294,
+          "free_ms": 0.038758,
+          "alloc_free_ms": 0.215052,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.200168,
+          "free_ms": 0.037676,
+          "alloc_free_ms": 0.237844,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.200168,
+        "free_ms": 0.037801,
+        "alloc_free_ms": 0.237844
+      }
+    }
+  }
+}

@@ -1,4 +1,4 @@
-//! Experimental synchronous GA106 compute clearing; callers hold the node lock.
+//! Synchronous GA102/GA106 compute clearing; callers hold the node lock.
 //! Uses the checked SM86 payload and shared golden-channel GR bootstrap.
 //! All private channel backing stays until proven GSP shutdown, including
 //! partial setup. Every clear completes before the allocation is granted.
@@ -150,7 +150,8 @@ fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 pub(crate) fn supported(g: &Ga10xGpu) -> bool {
     !g.gmc()
         && g.boot_id().profile().is_some_and(|p| {
-            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 6
+            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere
+                && matches!(p.boot42_impl, 2 | 6)
         })
 }
 
