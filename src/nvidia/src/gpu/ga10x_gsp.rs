@@ -199,15 +199,19 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
 
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
+#[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
     TuringBar1(u64),
+    AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
-    /// Turing sets the VRAM PDB before triggering a BAR1 downgrade invalidate
-    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm, _nv040664rm).
+    /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
+    /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
+    /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
+    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm/_nv040944rm, _nv040664rm).
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
@@ -217,11 +221,14 @@ impl VfTlbInvalidate {
         const UPPER_PDB: u32 = 0xb8_30a4;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
+        const HUBTLB_ONLY: u32 = 1 << 2;
+        const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, command) = match self {
             Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
             Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -3552,31 +3559,49 @@ mod tests {
     }
 
     #[test]
-    fn turing_bar1_invalidate_matches_stock_register_order() {
+    fn bar1_invalidate_matches_stock_register_order() {
         use core::cell::RefCell;
 
-        // The VRAM root reported by the RTX 2080 Ti in #771. Expected order
-        // from the closed R580 TU102 invalidate path in the instruction oracle.
-        let trace = RefCell::new(std::vec::Vec::new());
-        VfTlbInvalidate::TuringBar1(0x2_b735_1000)
-            .issue(
-                || {
-                    trace.borrow_mut().push((0xb8_30b0, None));
-                    Ok::<(), ()>(())
-                },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
-            )
-            .unwrap();
-        assert_eq!(
-            trace.into_inner(),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30a0, Some(0x02b7_3510)),
-                (0xb8_30a4, Some(0)),
-                (0xb8_30b0, Some(0x8000_00c5)),
-                (0xb8_30b0, None),
-            ]
-        );
+        // Original R580 instruction oracle, BAR flags=1 and PTE_DOWNGRADE=1:
+        // TU102 (chip HAL 0x25) adds membar/ACK; GA106 (0x2e) uses
+        // NON_LINK_TLBS (scope=2), as the BAR1 caller requests.
+        for (command, encoded_pdb, trigger) in [
+            (
+                VfTlbInvalidate::TuringBar1(0x2_b735_1000),
+                0x02b7_3510,
+                0x8000_00c5,
+            ),
+            (
+                VfTlbInvalidate::AmpereBar1(0x2_f1ca_c000),
+                0x02f1_cac0,
+                0x8001_0005,
+            ),
+        ] {
+            let trace = RefCell::new(std::vec::Vec::new());
+            command
+                .issue(
+                    || {
+                        trace.borrow_mut().push((0xb8_30b0, None));
+                        Ok::<(), ()>(())
+                    },
+                    |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                )
+                .unwrap();
+            assert_eq!(
+                trace.into_inner(),
+                [
+                    (0xb8_30b0, None),
+                    (0xb8_30a0, Some(encoded_pdb)),
+                    (0xb8_30a4, Some(0)),
+                    (0xb8_30b0, Some(trigger)),
+                    (0xb8_30b0, None),
+                ]
+            );
+            assert_eq!(
+                command.issue(|| Err(-110), |_, _| panic!("write before idle")),
+                Err(-110)
+            );
+        }
     }
 
     #[test]
