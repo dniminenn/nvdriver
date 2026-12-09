@@ -107,9 +107,9 @@ struct SysmemPageTree {
     active: bool,
     v3: bool,
     globals_mapped: bool,
-    /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
-    /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
-    /// loses no file-wide mapping (`TreeHold`).
+    /// Unconfirmed channel stops keep the file's semaphore pools allocated. `keep_gpu_va_space` also clears
+    /// the token. A failed retirement keeps the token for cleanup retries, but rejects all new mappings;
+    /// file-wide mappings exclude either kind of kept tree (`TreeHold`).
     hold: TreeHold,
     token: u64,
     owner: usize,
@@ -147,6 +147,11 @@ impl CachedMaps for KernelVec<CachedMap> {
 }
 
 impl SysmemPageTree {
+    /// Failed retirement keeps the tree available for cleanup, never for new PTEs.
+    fn accepts_mappings(&self) -> bool {
+        self.active && self.hold.takes_new_mappings() && !self.l2_pending
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
@@ -365,7 +370,7 @@ impl SysmemPageTree {
     /// low 64 bits = PTE with VALID=1/IS_PDE=0, high 64 bits = 0), matching
     /// `uvm_pascal_mmu.c` `page_table_depth_pascal(UVM_PAGE_SIZE_2M) == 3`.
     fn write_pte_2m(&mut self, va: u64, pte: u64) -> HugeMapResult {
-        if !self.active {
+        if !self.accepts_mappings() {
             return HugeMapResult::NoMemory;
         }
         let (i3, i2, i1, i0, _) = self.indices(va);
@@ -393,7 +398,7 @@ impl SysmemPageTree {
     }
 
     fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
-        if !self.active {
+        if !self.accepts_mappings() {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -564,12 +569,26 @@ fn keeps_memory(owner: usize) -> bool {
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
 /// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`).
 fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
-    tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
+    tree.owner == owner && tree.accepts_mappings()
 }
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees.iter_mut().find(|t| t.active && t.token == token)
+}
+
+/// Mapping lookup rejects a kept/pending tree without hiding it from retirement retries.
+/// `missing` preserves the caller's existing no-tree contract (channel resources are optional).
+fn find_tree_for_mapping_mut(
+    token: u64,
+    missing: NvStatus,
+) -> Result<&'static mut SysmemPageTree, NvStatus> {
+    let tree = find_tree_mut(token).ok_or(missing)?;
+    if tree.accepts_mappings() {
+        Ok(tree)
+    } else {
+        Err(status::INVALID_STATE)
+    }
 }
 
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
@@ -1037,8 +1056,9 @@ impl Backend for KernelUvmBackend {
         if offset.checked_add(length).is_none_or(|end| end > size) {
             return Ok(status::INVALID_ARGUMENT);
         }
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
+        let tree = match find_tree_for_mapping_mut(gpu_va_space, status::INVALID_STATE) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(st),
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
@@ -1324,8 +1344,9 @@ impl Backend for KernelUvmBackend {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable> {
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::OK);
+        let tree = match find_tree_for_mapping_mut(gpu_va_space, status::OK) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(st),
         };
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
@@ -1442,8 +1463,9 @@ impl Backend for KernelUvmBackend {
         let Some(pool_idx) = table.find_pool(owner, base) else {
             return Ok(status::INVALID_ADDRESS);
         };
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
+        let tree = match find_tree_for_mapping_mut(gpu_va_space, status::INVALID_STATE) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(st),
         };
         for slot in table.pages.iter() {
             if slot.pool == pool_idx as u32 {
@@ -1517,8 +1539,9 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
+        let tree = match find_tree_for_mapping_mut(gpu_va_space, status::INVALID_STATE) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(st),
         };
         let pages = length / PAGE_4K;
         for i in 0..pages {
@@ -1700,8 +1723,9 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(status::OK);
         }
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
+        let tree = match find_tree_for_mapping_mut(gpu_va_space, status::INVALID_STATE) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(st),
         };
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let tree_owner = tree.owner;
@@ -1953,7 +1977,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                 && va >= r.base
                 && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
                 && trees_ro.iter().any(|t| {
-                    t.active
+                    t.accepts_mappings()
                         && (self.faulting_gpu_id == 0 || t.gpu_id == self.faulting_gpu_id)
                         && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
                 })
@@ -1977,7 +2001,7 @@ impl FaultPageMapper for ManagedFaultMapper {
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
-            if !tree.active {
+            if !tree.accepts_mappings() {
                 continue;
             }
             if self.faulting_gpu_id != 0 && tree.gpu_id != self.faulting_gpu_id {

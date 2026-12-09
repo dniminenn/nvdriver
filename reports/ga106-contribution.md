@@ -138,3 +138,36 @@ Tested module SHA-256:
 `0feb71be863783b8860964ec5f97cf824c27f222ffa882c8a37c58105fbfd6ed`.
 This retention follow-up was not rerun on GA102; its earlier performance evidence
 is unchanged.
+
+## Failed-retirement mapping admission
+
+A failed partial external-map cleanup can leave no interval in the VA-space
+mapping ledger. The kept page tree now rejects new mappings directly, including
+4 KiB/2 MiB writes, channel resources, semaphore pools, reflected scheduler pages,
+managed prefetch and fault mappings. Cleanup still finds the tree and may retry
+retirement. Even a successful retry does not reopen a kept tree for mappings;
+that GPU VA space must be destroyed. This closes same-VA-space reuse after failed
+retirement; retained backing was already pinned against cross-client reuse.
+
+An extracted-production fixture injects TLB and L2 retirement failures, then
+checks remap refusal and cleanup reachability, including after a successful retry.
+The optional channel-resource missing-tree success contract is preserved. No
+hardware failure was deliberately induced.
+
+The shared guard also prevents fault-driven PTE writes into trees kept after an
+unconfirmed channel stop, not only after failed retirement. If no accepting tree
+remains, those replayable faults are cancelled. A semaphore-pool operation that
+would map into a kept VA space fails for the file; channel-resource mapping into
+that VA space is refused as well. Existing mappings remain retained.
+
+After integrating upstream `31338120`, the complete gate passed with 2,199 tests,
+fmt/clippy, module/codegen, QEMU, IOMMU and empty-target live checks (the same
+optional skips). The guest feature-mask expectation was updated to include the
+IMEX bit now advertised by upstream's profile-default change. Removing the kept
+tree predicate makes the admission fixture fail.
+
+The combined module passed fresh GA106 CUDA smoke, five full 256 MiB zero/poison
+checks, 20 dirty cycles, clean unload and unchanged health checks. Median
+allocation/free was 1.016 ms. Module SHA-256:
+`71640d55b310bc79bc444a934af3553d6a9d46e329e002fee87e6ce48d7ce2ac`.
+GA102 was not rerun for these review and integration changes.
