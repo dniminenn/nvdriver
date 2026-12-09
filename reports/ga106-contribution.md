@@ -171,3 +171,34 @@ checks, 20 dirty cycles, clean unload and unchanged health checks. Median
 allocation/free was 1.016 ms. Module SHA-256:
 `71640d55b310bc79bc444a934af3553d6a9d46e329e002fee87e6ce48d7ce2ac`.
 GA102 was not rerun for these review and integration changes.
+
+## Multi-GPU failure cleanup and quarantine policy
+
+External-map transactions now route backend failures through rollback and attempt
+cleanup on every GPU changed by the request. A failed retirement keeps its own
+mapping reservation; it does not skip cleanup on other GPUs. The first backend
+error is preserved. Mock-backend tests cover overlap-retirement and map failures,
+status failures, a rollback failure on the first GPU, cleanup of the second GPU,
+and a later successful cleanup retry. No live multi-GPU fault was induced.
+
+Allocation-wide quarantine remains intentional. All holders of that backing lose
+new token-based mappings and CPU operations until reboot. Existing DMA mappings
+stay retained, not revoked; their contents are not guaranteed while writes remain
+unconfirmed. Unrelated allocations are not quarantined by this operation.
+`rmapi::memory::release` flushes the object's GPU before release, which cannot
+prove retirement on a different failed GPU. Preserving the token alone could
+therefore allow a healthy-GPU free to release pages still writable by that GPU.
+Safe narrower recovery needs allocation-level retention on every final-release
+path and per-(allocation, GPU) DMA retention/coherence rules; it is future work.
+This is deliberately stricter than 580.178.04's `uvm_ext_gpu_map_destroy`, which
+checks L2 invalidation with a debug-only `UVM_ASSERT`, not a release-build recovery
+protocol (`uvm_map_external.c:1280–1293`, `uvm_common.h:163–170`).
+
+Validation of the rollback follow-up passed `tools/validate_all.sh`: 2,201 tests,
+fmt/clippy, module/codegen, QEMU, IOMMU and live controls, with the same three
+optional skips listed above. Fresh GA106 CUDA smoke, five full 256 MiB zero/poison
+checks and 20 dirty cycles passed. Allocation/free median was 1.011 ms; clean
+unload left health checks unchanged. The multi-GPU failure paths were tested
+with mock backends, not induced hardware faults. GA102 was not rerun.
+Module SHA-256:
+`c5a41ddc68ec05283a37cc40c1318f1bbd8f75bb4fbc5d712c76337cc9a2b1b6`.

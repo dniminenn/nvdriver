@@ -33,6 +33,8 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    unavailable_map: Option<u64>,
+    unavailable_unmap: Vec<u64>,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -175,6 +177,9 @@ impl Backend for Mock {
                 memory.object, attributes.mapping_type
             ),
         );
+        if self.unavailable_map == Some(token) {
+            return Err(Unavailable("map unavailable"));
+        }
         if result == status::OK {
             if let Some(tree) = self.tree(token) {
                 tree.mapped.push((base, base + length));
@@ -185,6 +190,9 @@ impl Backend for Mock {
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+        if self.unavailable_unmap.contains(&token) {
+            return Err(Unavailable("unmap unavailable"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
@@ -450,6 +458,17 @@ fn map<const R: usize, const C: usize>(
     entries: &[Vec<u8>],
     count: u64,
 ) -> u32 {
+    map_result(file, mock, base, length, entries, count).expect("mapping backend available")
+}
+
+fn map_result<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> Result<u32, Unavailable> {
     let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
     let mut block = vec![0u8; route.size];
     put64(&mut block, 0, base);
@@ -462,10 +481,10 @@ fn map<const R: usize, const C: usize>(
     put32(&mut block, 0x2424, 0xc1d0_0001);
     put32(&mut block, 0x2428, 0x5c00_0052);
     assert_eq!(
-        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
-        Ok(0)
+        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm)?,
+        0
     );
-    ioctl::get32(&block, route.status)
+    Ok(ioctl::get32(&block, route.status))
 }
 
 fn pool(
@@ -5116,4 +5135,118 @@ fn kernel_file_mmap_uses_the_shared_vma_rules() {
         ),
         Ok(-95)
     );
+}
+
+#[test]
+fn external_map_unavailable_rolls_back_earlier_gpus() {
+    let base = 0x2_0000_0000;
+    let length = 0x1000;
+    for overlap_failure in [false, true] {
+        let (mut file, mut mock) = ready();
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                length
+            ),
+            0
+        );
+        let a = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+        let b = attributes(&UUID_B, [1, 0, 0, 0, 0]);
+        if overlap_failure {
+            assert_eq!(
+                map(
+                    &mut file,
+                    &mut mock,
+                    base,
+                    length,
+                    core::slice::from_ref(&b),
+                    1
+                ),
+                0
+            );
+            mock.unavailable_unmap.push(0x102);
+        } else {
+            mock.unavailable_map = Some(0x102);
+        }
+        mock.taken();
+        let expected = if overlap_failure {
+            "unmap unavailable"
+        } else {
+            "map unavailable"
+        };
+        assert_eq!(
+            map_result(&mut file, &mut mock, base, length, &[a, b], 2),
+            Err(Unavailable(expected))
+        );
+        assert!(mock.mapped(0x101).is_empty());
+        let maps = checked_maps(&file);
+        if overlap_failure {
+            assert_eq!(maps.len(), 1);
+            assert_eq!(maps[0].0, 1);
+            assert_eq!(mock.mapped(0x102), vec![(base, base + length)]);
+        } else {
+            assert!(maps.is_empty());
+            assert!(mock.mapped(0x102).is_empty());
+        }
+        assert!(mock
+            .taken()
+            .contains(&format!("unmap_external 101 {base:x} {length:x}")));
+    }
+}
+
+#[test]
+fn external_map_rollback_keeps_failed_reservations_and_visits_other_gpus() {
+    let base = 0x2_0000_0000;
+    let length = 0x1000;
+    for backend_failure in [false, true] {
+        let (mut file, mut mock) = ready();
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+        if backend_failure {
+            assert_eq!(register_gpu(&mut file, &mut mock, &UUID_C).0, 0);
+            assert_eq!(register_va_space(&mut file, &mut mock, &UUID_C), 0);
+            mock.unavailable_map = Some(0x103);
+        }
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                length
+            ),
+            0
+        );
+        mock.unavailable_unmap.push(0x101);
+        mock.taken();
+        let entries = [UUID_A, UUID_B, UUID_C].map(|u| attributes(&u, [1, 0, 0, 0, 0]));
+        let expected = if backend_failure {
+            "map unavailable"
+        } else {
+            "unmap unavailable"
+        };
+        assert_eq!(
+            map_result(&mut file, &mut mock, base, length, &entries, 3),
+            Err(Unavailable(expected))
+        );
+        assert_eq!(mock.mapped(0x101), vec![(base, base + length)]);
+        assert!(mock.mapped(0x102).is_empty());
+        let maps = checked_maps(&file);
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].0, 0);
+        let log = mock.taken();
+        assert!(log.contains(&format!("unmap_external 101 {base:x} {length:x}")));
+        assert!(log.contains(&format!("unmap_external 102 {base:x} {length:x}")));
+        mock.unavailable_unmap.clear();
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, base, length, &UUID_A),
+            0
+        );
+        assert!(checked_maps(&file).is_empty());
+    }
 }

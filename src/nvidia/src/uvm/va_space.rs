@@ -1467,6 +1467,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let mut mapped = 0u32;
         let mut result = status::OK;
+        let mut unavailable = None;
         for index in 0..count as usize {
             let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
             if mapping_type_invalid(attributes.mapping_type)
@@ -1491,7 +1492,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
-            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            let split_status = match self.unmap_external_in_range(backend, gpu.id, token, base, end)
+            {
+                Ok(st) => st,
+                Err(error) => {
+                    unavailable = Some(error);
+                    break;
+                }
+            };
             if split_status != status::OK {
                 if split_status == status::NO_MEMORY {
                     backend.external_map_table_full(gpu.id);
@@ -1504,7 +1512,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            result = match backend.map_external(token, &memory, base, length, offset, &attributes) {
+                Ok(st) => st,
+                Err(error) => {
+                    unavailable = Some(error);
+                    break;
+                }
+            };
             if result != status::OK {
                 break;
             }
@@ -1523,16 +1537,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             );
             mapped |= 1 << gpu.id;
         }
-        if result != status::OK {
-            // Tear down only the mappings this call created.
+        if result != status::OK || unavailable.is_some() {
+            // Try every GPU changed by this call, even if one retirement fails.
+            // unmap_maps_within keeps reservations whose retirement is unconfirmed.
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if let Err(error) = self.unmap_maps_within(backend, gpu, token, base, end) {
+                        let _ = unavailable.get_or_insert(error);
+                    }
                 }
             }
         }
-        Ok(result)
+        match unavailable {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
     }
 
     /// `uvm_api_free` -> `uvm_free`.
