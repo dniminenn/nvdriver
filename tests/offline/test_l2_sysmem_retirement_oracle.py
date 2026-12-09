@@ -49,7 +49,7 @@ class L2SysmemRetirementOracleTests(unittest.TestCase):
     def test_every_deviation_is_nvdriver_keeping_pages_the_original_would_free(self) -> None:
         rows = {row["case"]: row for row in json.loads(REPORT.read_text())["cases"]}
         stricter = {name for name, row in rows.items() if "stricter" in row}
-        self.assertEqual(stricter, {"dirty_flush_timeout", "gpu_lost"})
+        self.assertEqual(stricter, {"dirty_flush_timeout", "gpu_lost", "dirty_flush_pri_error", "vf_invalidate_pri_error"})
         for name in stricter:
             self.assertEqual(rows[name]["original_status"], 0, name)
             self.assertNotEqual(rows[name]["nvdriver_result"], "ok", name)

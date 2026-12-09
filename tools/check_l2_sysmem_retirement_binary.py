@@ -83,7 +83,7 @@ def load(path):
 
 
 def run(image, *, target=SYSTEM_MEMORY, op=INVALIDATE, aperture=None, busy=None, stuck=(), timeout_after=None,
-        lost_after=None, vf_offset=PF_VF_OFFSET):
+        lost_after=None, vf_offset=PF_VF_OFFSET, error_reads=None):
     """`busy[reg]` busy reads before idle; `stuck` regs never idle; checkTimeout answers TIMEOUT from call
     `timeout_after` on; from read `lost_after` on every register reads all ones and the GPU is marked lost."""
     code, funcs, stubs = image
@@ -112,6 +112,8 @@ def run(image, *, target=SYSTEM_MEMORY, op=INVALIDATE, aperture=None, busy=None,
         if lost_after is not None and state["reads"] > lost_after:
             uc.mem_write(GPU + GPU_LOST, b"\x01")
             value = 0xFFFFFFFF
+        elif reg in (error_reads or {}):
+            value = error_reads[reg]
         elif reg in stuck:
             value = 3
         elif busy.get(reg, 0) > 0:
@@ -172,9 +174,9 @@ def run(image, *, target=SYSTEM_MEMORY, op=INVALIDATE, aperture=None, busy=None,
     return {"status": uc.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF, "events": events}
 
 
-def nvdriver(*, busy=None, stuck=(), timeout_after=None, lost_after=None):
+def nvdriver(*, busy=None, stuck=(), timeout_after=None, lost_after=None, error_reads=None):
     """`uflush::evict_sysmem` on the same fixture: sysmembar, one deadline, FLUSH_DIRTY then the VF invalidate at the
-    physical function's fixed offset, one last read once the deadline passed; any timeout or all-ones read ends it
+    physical function's fixed offset, one last read once the deadline passed; any timeout, PRI-error or all-ones read ends it
     with an error."""
     busy, events, reads, polls = dict(busy or {}), [("sysmembar",), ("set-timeout",)], 0, 0
     for reg in (FLUSH_DIRTY, PF_VF_OFFSET + 0xF00):
@@ -188,8 +190,11 @@ def nvdriver(*, busy=None, stuck=(), timeout_after=None, lost_after=None):
             value = 3 if reg in stuck or busy.get(reg, 0) > 0 else 0
             if value and reg not in stuck:
                 busy[reg] -= 1
+            value = (error_reads or {}).get(reg, value)
             events.append(("r", reg, value))
-            if not value:
+            if value == 0xFFFFFFFF or value & 0xFFF00000 == 0xBAD00000:
+                return {"result": f"lost {reg:#x}", "events": events}
+            if value & 3 == 0:
                 break
             if expired:
                 return {"result": f"timeout {reg:#x}", "events": events}
@@ -207,11 +212,15 @@ CASES = [
     ("vf_invalidate_timeout", {}, {"stuck": (VF_INVALIDATE,), "timeout_after": 3}),
     ("dirty_flush_timeout", {}, {"stuck": (FLUSH_DIRTY,), "timeout_after": 3}),
     ("gpu_lost", {}, {"busy": {FLUSH_DIRTY: 1}, "lost_after": 1}),
+    ("dirty_flush_pri_error", {}, {"error_reads": {FLUSH_DIRTY: 0xBADF1100}}),
+    ("vf_invalidate_pri_error", {}, {"error_reads": {VF_INVALIDATE: 0xBADF1100}}),
     ("writeback_only_flushes_dirty", {"op": WRITEBACK}, None),
     ("vf_window_follows_virtual_reg_offset", {"vf_offset": 0x30000}, None),
 ]
 # Where nvdriver is deliberately stricter: the original reports success, nvdriver keeps the pages.
 STRICTER = {
+    "dirty_flush_pri_error": "with a raw PRI-error fixture read, the original poll accepts clear busy bits; nvdriver refuses retirement",
+    "vf_invalidate_pri_error": "with a raw PRI-error fixture read, the original poll accepts clear busy bits; nvdriver refuses retirement",
     "dirty_flush_timeout": "the original goes on to the VF invalidate under the expired timeout and returns its status",
     "gpu_lost": "the original returns NV_OK once it marked the GPU lost (OBJGPU 0x918), retiring nothing",
 }

@@ -76,7 +76,27 @@ PROMs, including A100 PCIe, now obtain their base from the IFR header as the ori
 does; that board path has offline
 coverage but no hardware validation here. The parser deliberately refuses a
 zero-length non-last image and an extent beyond the PROM window, where the
-original can loop forever or read beyond the window.
+original can loop forever or read beyond the window. It also refuses IFR v3
+flash-status-plus-4096 overflow instead of wrapping back into the PROM window.
+BAR1 bind and L2 retirement reject PRI-error reads before testing busy bits; stock
+passes those values through and can accept their clear low bits. These are
+deliberate fail-closed deviations, covered by fault-injection tests.
 
 Further performance changes are deferred. The final rebased revision's validation
 and smoke-test results will be recorded in the pull request.
+
+## Review hardening follow-up
+
+The PRI-error and IFR-overflow fixes passed `tools/validate_all.sh`: 2,194 tests,
+fmt/clippy, module/codegen audit, QEMU, IOMMU and empty-target live checks. The
+previous optional strict-ledger, 620-header and GP106-oracle skips remain skips.
+All 19 original ROM cases and the expanded 11-case L2 instruction oracle passed;
+the new wrapped-directory Rust test is an intentional deviation from stock.
+The BAR1 fixture exercises the actual extracted production method.
+
+The final module passed GA106 CUDA smoke (including graph/VMM, managed memory
+and two processes), five full 256 MiB zero/poison checks plus 20 dirty cycles,
+and clean unload without new taint or blocked driver tasks. Module SHA-256:
+`35bce8114a6a7665cc39c37a1ad1fc53e7f377c38f4d5bad29b5d6467e180911`.
+GA102 was not rerun for this error-path hardening follow-up; its performance
+results above belong to the preceding implementation.

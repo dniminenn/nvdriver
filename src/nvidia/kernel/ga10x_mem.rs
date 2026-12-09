@@ -629,7 +629,15 @@ impl Ga10xMem {
         }
         self.regs.wr(BLOCK, value);
         unsafe { nv_rs_pci_context_wc_flush() };
-        if crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(STATUS) & 3 == 0) {
+        let mut read_failed = false;
+        let done = crate::ga10x_gsp::poll_busy(200_000, || {
+            let status = self.regs.rd(STATUS);
+            read_failed = nv_rs_core::gpu::gr_golden::is_pri_error(status);
+            read_failed || status & 3 == 0
+        });
+        if read_failed {
+            Err(EIO)
+        } else if done {
             Ok(())
         } else {
             Err(ETIMEDOUT)

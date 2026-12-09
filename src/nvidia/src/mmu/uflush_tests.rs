@@ -8,6 +8,7 @@ struct Fake {
     log: Vec<(char, u32, u32)>,
     busy: [(u32, u32); 2],
     lost: Option<u32>,
+    error_value: u32,
     sysmembar: Result<(), FlushError>,
     deadline_polls: u32,
     polls: u32,
@@ -19,6 +20,7 @@ impl Fake {
             log: Vec::new(),
             busy: [(L2_FLUSH_DIRTY, 0), (VF_L2_SYSMEM_INVALIDATE, 0)],
             lost: None,
+            error_value: u32::MAX,
             sysmembar: Ok(()),
             deadline_polls: 4,
             polls: 0,
@@ -48,7 +50,7 @@ impl UflushIo for Fake {
     }
     fn read(&mut self, reg: u32) -> u32 {
         if self.lost == Some(reg) {
-            return u32::MAX;
+            return self.error_value;
         }
         let slot = self.busy.iter_mut().find(|s| s.0 == reg).unwrap();
         let value = if slot.1 > 0 {
@@ -125,6 +127,21 @@ fn all_ones_is_lost_not_idle_on_either_register() {
         let mut io = Fake::new();
         io.lost = Some(reg);
         assert_eq!(evict_sysmem(&mut io), Err(FlushError::Lost(reg)));
+    }
+}
+
+#[test]
+fn pri_error_with_clear_busy_bits_cannot_retire_either_register() {
+    for reg in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
+        for value in [0xbad0_0000, 0xbadf_1100, 0xbadf_5040] {
+            let mut io = Fake::new();
+            io.lost = Some(reg);
+            io.error_value = value;
+            assert_eq!(evict_sysmem(&mut io), Err(FlushError::Lost(reg)));
+            if reg == L2_FLUSH_DIRTY {
+                assert_eq!(io.writes(), vec![L2_FLUSH_DIRTY]);
+            }
+        }
     }
 }
 

@@ -20,7 +20,7 @@ pub enum FlushError {
     Sysmembar,
     /// The register stayed busy past the deadline.
     Timeout(u32),
-    /// The register read all ones: the GPU is not answering.
+    /// The register read all ones or a PRI error: completion cannot be established.
     Lost(u32),
 }
 
@@ -41,7 +41,7 @@ fn issue(io: &mut impl UflushIo, reg: u32) -> Result<(), FlushError> {
     let mut expired = false;
     loop {
         let value = io.read(reg);
-        if value == u32::MAX {
+        if crate::gpu::gr_golden::is_pri_error(value) {
             return Err(FlushError::Lost(reg));
         }
         if value & BUSY_MASK == 0 {
@@ -57,7 +57,7 @@ fn issue(io: &mut impl UflushIo, reg: u32) -> Result<(), FlushError> {
 /// Writes back dirty L2 lines and invalidates the clean system-memory lines, both under the one
 /// timeout `_nv041575rm` arms after the sysmembar. Stricter than the original, which ignores the
 /// sysmembar's status, keeps going past a failed dirty flush, and reports success for a GPU it
-/// marked lost: any failure, all ones included, fails the retirement, so the pages are kept.
+/// marked lost: any failure, including all-ones or PRI-error reads, fails retirement, so pages are kept.
 pub fn evict_sysmem(io: &mut impl UflushIo) -> Result<(), FlushError> {
     io.sysmembar()?;
     io.start_deadline();

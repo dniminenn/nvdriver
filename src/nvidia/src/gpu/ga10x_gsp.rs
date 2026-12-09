@@ -456,7 +456,11 @@ fn ifr_image_offset<R: FnMut(u32) -> u32>(
             1 | 2 => image = p.read(0, ((fixed1 >> 16) & 0x7fff) + 4, 4),
             3 => {
                 let flash_status = p.read(0, fixed2 & 0xf_ffff, 4);
-                let directory = flash_status.wrapping_add(4096);
+                // Deliberately stricter than _nv041266rm's 32-bit LEA: a corrupt
+                // offset must not wrap back into an apparently valid PROM directory.
+                let directory = flash_status
+                    .checked_add(4096)
+                    .ok_or(VbiosExtentError::Status(NV_ERR_INVALID_OFFSET))?;
                 let sig = p.read(0, directory, 4);
                 p.check()?;
                 if sig != u32::from_le_bytes(*b"RFRD") {
@@ -2797,6 +2801,24 @@ mod tests {
         let mut rom = vec![0u8; 0x4000];
         rom_image(&mut rom, 0, 4, 0, true, Some((0x100, 0xa, 4, 0)));
         assert_eq!(extent_of(&rom).0.map(|e| e.size), Ok(0x800));
+    }
+
+    #[test]
+    fn vbios_extent_refuses_wrapped_ifr_v3_directory_before_reading_it() {
+        // Stock's 32-bit LEA wraps 0xffff_f800 + 0x1000 to 0x800 and accepts
+        // this directory. This is an intentional hardening deviation, not an
+        // original-equality vector.
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[..4].copy_from_slice(b"NVGI");
+        rom[4..8].copy_from_slice(&(3u32 << 8).to_le_bytes());
+        rom[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+        rom[0x20..0x24].copy_from_slice(&0xffff_f800u32.to_le_bytes());
+        rom[0x800..0x804].copy_from_slice(b"RFRD");
+        rom[0x808..0x80c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom_image(&mut rom, 0x6000, 8, 0, true, None);
+        let (result, reads) = extent_of(&rom);
+        assert_eq!(result, Err(VbiosExtentError::Status(NV_ERR_INVALID_OFFSET)));
+        assert!(!reads.contains(&0x800));
     }
 
     #[test]

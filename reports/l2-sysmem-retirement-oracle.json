@@ -384,6 +384,86 @@
    "matches": true
   },
   {
+   "case": "dirty_flush_pri_error",
+   "fixture": "{'error_reads': {458768: 3135181056}}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0xbadf1100"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "lost 0x70010",
+   "stricter": "with a raw PRI-error fixture read, the original poll accepts clear busy bits; nvdriver refuses retirement",
+   "matches": true
+  },
+  {
+   "case": "vf_invalidate_pri_error",
+   "fixture": "{'error_reads': {12062464: 3135181056}}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0xbadf1100"
+    ]
+   ],
+   "nvdriver_result": "lost 0xb80f00",
+   "stricter": "with a raw PRI-error fixture read, the original poll accepts clear busy bits; nvdriver refuses retirement",
+   "matches": true
+  },
+  {
    "case": "writeback_only_flushes_dirty",
    "op": 2,
    "fixture": "None",
