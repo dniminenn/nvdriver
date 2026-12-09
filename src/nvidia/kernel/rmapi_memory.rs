@@ -1358,6 +1358,14 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     ))
 }
 
+/// Emergency retention keeps both DMA counters and conflict-scan entries intact.
+/// The caller holds nv_rs_rmapi_alloc_lock and has withdrawn the allocation token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_retain_for_alloc(alloc_ptr: *mut c_void) -> usize {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::retain_for_alloc(slots.as_mut_slice(), alloc_ptr as usize)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };

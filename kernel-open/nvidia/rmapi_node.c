@@ -808,6 +808,7 @@ size_t nv_rs_dma_reg_slot_len(void);
 bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr,
                             void **out_dm_ptr, bool *out_needs_sync);
 void *nv_rs_dma_reg_remove(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
+size_t nv_rs_dma_reg_retain_for_alloc(void *alloc_ptr);
 void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
 void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
 void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void *ctx), void *ctx);
@@ -838,6 +839,8 @@ struct nv_rs_rmapi_dma_map {
     u64 map_bytes;
     bool coherent;
     bool needs_sync;
+    /* Visible to alias checks, but no further DMA API operations are allowed. */
+    bool abandoned;
     unsigned long *mapped_pfn_ranks;
     unsigned long *mapped_pfn_bits;
     u64 mapped_pfn_unique;
@@ -3851,6 +3854,17 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
 }
 
+static void nv_rs_dma_abandon_map(void *dm_ptr, void *ctx)
+{
+    struct nv_rs_rmapi_dma_map *dm = dm_ptr;
+
+    (void)ctx;
+    dm->abandoned = true;
+}
+
+/* Protected by nv_rs_rmapi_alloc_lock; emergency retention is permanent. */
+static bool nv_rs_rmapi_abandon_pinned;
+
 void nv_rs_rmapi_os_abandon_pages(u64 token)
 {
     void *alloc;
@@ -3858,14 +3872,23 @@ void nv_rs_rmapi_os_abandon_pages(u64 token)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_alloc_reg_abandon(token);
-    /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
-     * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
-     * buffers while the GPU may still write through them. */
-    while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
-        maps++;
+    /* Keep DMA maps visible to physical-page alias conflict checks, including
+     * sync-required accounting. Retained records cannot be popped by allocation
+     * or device teardown; their backing and device references stay allocated. */
+    if (alloc) {
+        nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_abandon_map, NULL);
+        maps = nv_rs_dma_reg_retain_for_alloc(alloc);
+        /* Runtime callers still hold a file/module reference. Keep the conflict
+         * ledger alive too: unloading and reloading must not erase retained peers.
+         * As with devinit retention, this cannot cancel module_exit already entered. */
+        if (!nv_rs_rmapi_abandon_pinned) {
+            __module_get(THIS_MODULE);
+            nv_rs_rmapi_abandon_pinned = true;
+        }
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (alloc)
-        pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
+        pr_warn("nvidia_rs: pages a GPU may still write are retained; module unload is refused until reboot (token %llx, %llu DMA maps)\n",
                 token, maps);
 }
 
@@ -3991,7 +4014,7 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
     u64 req_start = ctx->offset;
     u64 req_end;
 
-    if (dm->coherent || !ctx->length)
+    if (dm->abandoned || dm->coherent || !ctx->length)
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
         return;
@@ -5511,7 +5534,8 @@ static int nv_rs_rmapi_candidate_has_dup_pfns_locked(struct nv_rs_rmapi_alloc *a
  * Lifetime invariant under `nv_rs_rmapi_alloc_lock`: every `other_alloc_ptr` present in
  * `DMA_MAP_SLOTS` is guaranteed live with valid `pages[]` because `nv_rs_rmapi_alloc_destroy`
  * drains all DMA-map records for an allocation under `nv_rs_rmapi_alloc_lock` before unpinning
- * or freeing its pages or struct. */
+ * or freeing its pages or struct. Emergency-abandoned entries retain their allocation,
+ * pages and maps permanently, so they satisfy the same pointer-lifetime invariant. */
 struct nv_rs_dma_peer {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm;

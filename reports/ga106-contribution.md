@@ -100,3 +100,41 @@ and clean unload without new taint or blocked driver tasks. Module SHA-256:
 `35bce8114a6a7665cc39c37a1ad1fc53e7f377c38f4d5bad29b5d6467e180911`.
 GA102 was not rerun for this error-path hardening follow-up; its performance
 results above belong to the preceding implementation.
+
+## Retained DMA conflict accounting
+
+Emergency abandonment now retains DMA ledger entries as well as their backing
+pages and device references. Alias checks still see retained mappings and their
+bounce-buffer synchronization requirements; normal lookup, mutation and teardown
+cannot reuse or remove them, and DMA sync skips abandoned maps. Table growth
+preserves this state. Conflicting alias DMA mappings and CPU atomics on pages
+overlapping retained bounced mappings remain refused until reboot. This is a fix to
+nvdriver's own allocation-lifetime invariant, not a stock performance claim.
+
+Runtime abandonment takes one permanent module reference so unloading and
+reloading cannot erase the retained-peer ledger. Recovery from this error path
+requires reboot. Taking a reference cannot cancel module exit already in progress;
+the ioctl and file-release paths hold their existing file/module references.
+An abandonment first reached from remove inside module exit is a residual case:
+the pin cannot stop that exit, and the ledger storage is released. This change
+also applies to the older RM abandonment callers; the separate UVM CPU DMA ledger
+(`uvm_dma_*`) is outside this change.
+
+The regression fixture links the production Rust ledger and kernel exports to
+the extracted C abandonment and physical-alias admission functions. It checks
+coherent and bounced peers, conflict visibility, counters, cleanup and sync
+exclusion, and
+the one-time module pin. Unit tests cover table growth and collision backshift.
+These are offline failure injections; no GPU fault was deliberately induced.
+
+The final retention revision passed the full validation script: 2,196 tests,
+fmt/clippy, module/codegen, QEMU, IOMMU and empty-target live checks, with the same
+optional skips recorded above. The extracted sync-guard fixture also fails when
+the abandoned-map guard is deliberately removed.
+
+Fresh GA106 CUDA smoke, five full 256 MiB zero/poison checks and 20 dirty cycles
+passed. Median allocation/free was 1.015 ms; clean unload and health checks passed.
+Tested module SHA-256:
+`0feb71be863783b8860964ec5f97cf824c27f222ffa882c8a37c58105fbfd6ed`.
+This retention follow-up was not rerun on GA102; its earlier performance evidence
+is unchanged.

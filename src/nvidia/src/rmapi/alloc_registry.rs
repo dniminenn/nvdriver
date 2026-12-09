@@ -757,6 +757,9 @@ pub struct DmaMapRecord {
     /// second bounced mapping), so CPU sync on reads cannot copy a stale bounce buffer
     /// over newer writes from another GPU.
     pub needs_sync: bool,
+    /// Still DMA-visible after emergency abandonment. Conflict scans must see it,
+    /// but normal lookup, mutation and teardown must never reuse or remove it.
+    pub retained: bool,
 }
 
 /// Failure reason returned by [`DmaMapLedger::insert_with_sync`].
@@ -808,7 +811,7 @@ impl DmaMapLedger {
                 return 0;
             };
             if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
-                return rec.dm_ptr;
+                return if rec.retained { 0 } else { rec.dm_ptr };
             }
         }
         0
@@ -831,7 +834,8 @@ impl DmaMapLedger {
                 Some(rec)
                     if rec.alloc_ptr == alloc_ptr
                         && rec.gpu_id == gpu_id
-                        && rec.dev_ptr == dev_ptr =>
+                        && rec.dev_ptr == dev_ptr
+                        && !rec.retained =>
                 {
                     return Self::remove_at_record(slots, i);
                 }
@@ -873,8 +877,8 @@ impl DmaMapLedger {
                 return true;
             };
             if rec.alloc_ptr == alloc_ptr
-                && rec.dm_ptr != exclude_dm_ptr
-                && (needs_sync || rec.needs_sync)
+                && (rec.retained
+                    || (rec.dm_ptr != exclude_dm_ptr && (needs_sync || rec.needs_sync)))
             {
                 return false;
             }
@@ -902,10 +906,14 @@ impl DmaMapLedger {
                         dev_ptr,
                         dm_ptr,
                         needs_sync,
+                        retained: false,
                     });
                     return Ok(());
                 }
                 Some(rec) if rec.alloc_ptr == alloc_ptr => {
+                    if rec.retained {
+                        return Err(DmaMapInsertError::Conflict);
+                    }
                     if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                         return Err(DmaMapInsertError::Duplicate);
                     }
@@ -938,6 +946,9 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr {
+                if rec.retained {
+                    return None;
+                }
                 if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                     target = Some(i);
                 } else {
@@ -985,6 +996,9 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                if rec.retained {
+                    return None;
+                }
                 let transitioned = rec.needs_sync;
                 rec.needs_sync = false;
                 return Some(transitioned);
@@ -1017,7 +1031,7 @@ impl DmaMapLedger {
 
     /// Moves every record of `old` into the empty table `new`. `false` if `new` is too small.
     pub fn rehash(old: &[Option<DmaMapRecord>], new: &mut [Option<DmaMapRecord>]) -> bool {
-        old.iter().flatten().all(|r| {
+        let inserted = old.iter().flatten().all(|r| {
             Self::insert_with_sync(
                 new,
                 r.alloc_ptr,
@@ -1027,7 +1041,34 @@ impl DmaMapLedger {
                 r.needs_sync,
             )
             .is_ok()
-        })
+        });
+        if inserted {
+            // Mark only after inserting all peers: retained allocations refuse
+            // new maps, but their existing coherent peers must survive growth.
+            for r in old.iter().flatten().filter(|r| r.retained) {
+                Self::retain_for_alloc(new, r.alloc_ptr);
+            }
+        }
+        inserted
+    }
+
+    /// Keeps every map of an abandoned allocation in conflict accounting while
+    /// excluding it from normal access and destruction. Idempotent; no allocation.
+    pub fn retain_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+        if alloc_ptr == 0 {
+            return 0;
+        }
+        let mut count = 0;
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            let Some(rec) = slots[i].as_mut() else {
+                break;
+            };
+            if rec.alloc_ptr == alloc_ptr {
+                rec.retained = true;
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Empties slot `hole`, returning its removed record, and moves later records of its probe
@@ -1062,7 +1103,9 @@ impl DmaMapLedger {
         for i in Self::probe(slots.len(), alloc_ptr) {
             match slots[i] {
                 None => return None,
-                Some(rec) if rec.alloc_ptr == alloc_ptr => return Self::remove_at_record(slots, i),
+                Some(rec) if rec.alloc_ptr == alloc_ptr && !rec.retained => {
+                    return Self::remove_at_record(slots, i);
+                }
                 Some(_) => {}
             }
         }
@@ -1083,7 +1126,7 @@ impl DmaMapLedger {
         }
         match slots
             .iter()
-            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr))
+            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr && !r.retained))
         {
             Some(i) => Self::remove_at_record(slots, i),
             None => None,
@@ -1870,6 +1913,75 @@ mod tests {
         ledger.release_charge(55, true);
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn retained_dma_keeps_conflict_visibility_but_refuses_cleanup_and_mutation() {
+        let mut slots = [None; 8];
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, 1, 2, 3, 4, true),
+            Ok(())
+        );
+        assert_eq!(DmaMapLedger::retain_for_alloc(&mut slots, 1), 1);
+        assert_eq!(DmaMapLedger::retain_for_alloc(&mut slots, 1), 1);
+        assert!(DmaMapLedger::has_any_needs_sync(&slots));
+        assert_eq!(slots.iter().flatten().count(), 1);
+        assert!(slots.iter().flatten().all(|r| r.retained && r.needs_sync));
+        assert_eq!(DmaMapLedger::find(&slots, 1, 2, 3), 0);
+        assert!(!DmaMapLedger::can_admit(&slots, 1, 4, false));
+        assert!(!DmaMapLedger::can_admit(&slots, 1, 0, true));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, 1, 5, 6, 7, false),
+            Err(DmaMapInsertError::Conflict)
+        );
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut slots, 1, 2, 3),
+            None
+        );
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut slots, 1, 2, 3),
+            None
+        );
+        assert_eq!(DmaMapLedger::remove_record(&mut slots, 1, 2, 3), None);
+        assert_eq!(DmaMapLedger::pop_for_alloc_record(&mut slots, 1), None);
+        assert_eq!(DmaMapLedger::pop_for_dev_record(&mut slots, 3), None);
+        let mut grown = [None; 16];
+        assert!(DmaMapLedger::rehash(&slots, &mut grown));
+        assert!(DmaMapLedger::has_any_needs_sync(&grown));
+        assert!(grown.iter().flatten().all(|r| r.retained));
+        assert_eq!(DmaMapLedger::pop_for_dev_record(&mut grown, 3), None);
+    }
+
+    #[test]
+    fn retained_coherent_peers_survive_backshift_growth_and_device_drain() {
+        let mut slots = [None; 8];
+        let a = 1;
+        let b = (2..1000)
+            .find(|b| DmaMapLedger::home(8, *b) == DmaMapLedger::home(8, a))
+            .unwrap();
+        assert!(DmaMapLedger::insert(&mut slots, b, 0, 3, 40));
+        assert!(DmaMapLedger::insert(&mut slots, a, 0, 3, 41));
+        assert!(DmaMapLedger::insert(&mut slots, a, 1, 4, 42));
+        assert_eq!(DmaMapLedger::retain_for_alloc(&mut slots, a), 2);
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 3), 40);
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 3), 0);
+        assert_eq!(slots.iter().flatten().count(), 2);
+        let mut grown = [None; 16];
+        assert!(DmaMapLedger::rehash(&slots, &mut grown));
+        assert_eq!(grown.iter().flatten().filter(|r| r.retained).count(), 2);
+        assert!(!DmaMapLedger::has_any_needs_sync(&grown));
+        assert!(!DmaMapLedger::can_admit(&grown, a, 0, true));
+        let mut seen = [0; 2];
+        let mut count = 0;
+        DmaMapLedger::for_each_for_alloc(&grown, a, |p| {
+            seen[count] = p;
+            count += 1;
+        });
+        assert_eq!(count, 2);
+        seen.sort_unstable();
+        assert_eq!(seen, [41, 42]);
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut grown, a), 0);
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut grown, 4), 0);
     }
 
     #[test]
