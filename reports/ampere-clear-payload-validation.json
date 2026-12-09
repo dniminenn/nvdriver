@@ -1,0 +1,41 @@
+{
+  "scope": "Offline SM86 zero-clear payload; not wired into kernel allocation path",
+  "gpu": "RTX 3060 GA106",
+  "compiler": "ptxas 13.5.37 -arch=sm_86",
+  "schema": "https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clc7c0qmd.h",
+  "source_sha256": "96b57239bdaf62c78b5e53d13924452faa8c6d12b5bd16327e2e7f99d6b91830",
+  "code_sha256": "aa4d5b9943bf0bf9c4c8d47dccfa8b15bc0f10109a815a7c76d8a8f1d4c4dbce",
+  "resources": {
+    "code_bytes": 512,
+    "registers": 10,
+    "stack_bytes": 0,
+    "shared_bytes": 0,
+    "local_bytes": 0,
+    "constant0_bytes": 368
+  },
+  "schema_tests": {
+    "passed": 5,
+    "includes_gv100_regressions": true
+  },
+  "cuda_hardware_checks": {
+    "full_zero_and_4k_guards": [
+      16,
+      4096,
+      1048592,
+      268435456
+    ],
+    "stock620_256mib_ms": 0.793387,
+    "nvdriver_with_cuda580_256mib_ms": 0.7937935,
+    "blocks": 1792,
+    "threads": 256,
+    "samples": 20,
+    "warmup": 5
+  },
+  "limitations": [
+    "CUDA execution validates the shader, not native channel bootstrap or QMD submission.",
+    "No allocation or above-stock performance gain claimed.",
+    "The QMD policy includes conservative cache invalidation and system release barriers; it is not asserted byte-identical to CUDA.",
+    "Full validation gate and hardware submission still required after kernel integration."
+  ],
+  "evidence_stage": "Historical component experiment before final integration; see ga106-contribution.md for final scope and validation."
+}

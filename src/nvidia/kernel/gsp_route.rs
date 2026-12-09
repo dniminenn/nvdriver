@@ -7062,7 +7062,10 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
-    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+    if ga10x::vram_grants_blocked(gpu) {
+        return Some(false);
+    }
+    ga10x::get(gpu).map(|g| crate::ga10x_objects::clear::zero(g, phys, bytes).is_ok())
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
@@ -7073,6 +7076,31 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
         crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
     }
     Some(ok)
+}
+
+/// Whether `gpu` may map system memory GPU-cached through UVM: an Ampere GSP-RM GPU, the only family whose L2
+/// retirement ([`ga10x_retire_sysmem_cache`]) is implemented. Every other GPU keeps such mappings volatile.
+pub(crate) fn ga10x_caches_sysmem(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| retires_sysmem_l2(g))
+}
+
+fn retires_sysmem_l2(g: &Ga10xGpu) -> bool {
+    g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ampere)
+}
+
+/// The L2 retirement of released or unmapped GPU-cacheable system memory (`memdescFree` and
+/// `uvm_ext_gpu_map_destroy`'s invalidate). An error: lines of the pages may still be in the GPU's L2, so the
+/// pages must not be handed back. A GPU no longer active is an error only while its DMA is quarantined; other
+/// families keep their behaviour (no operation).
+pub(crate) fn ga10x_retire_sysmem_cache(gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
+    match ga10x::get(gpu) {
+        Some(g) if retires_sysmem_l2(g) => g
+            .evict_sysmem_l2()
+            .map_err(|_| nv_rs_abi::NvStatus(ST_TIMEOUT)),
+        Some(_) => Ok(()),
+        None if ga10x::dma_quarantined(gpu) => Err(nv_rs_abi::NvStatus(ST_INVALID_STATE)),
+        None => Ok(()),
+    }
 }
 
 /// Flushes MMU TLBs on every active GSP-RM GPU (for broadcast `gpu_id == 0` flushes on

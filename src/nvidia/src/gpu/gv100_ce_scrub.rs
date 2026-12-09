@@ -143,7 +143,118 @@ fn push_word(out: &mut [u32], len: &mut usize, word: u32) -> bool {
     true
 }
 
+/// One non-secure RM CE clear, as emitted by original 580 `channelFillCePb`
+/// (`_nv019345rm`). This deliberately differs from the UVM encoder below:
+/// RM uses subchannel 0, byte-wide CONST_A remapping, an inline completion
+/// semaphore, and a trailing HOST semaphore for command-buffer retirement.
+/// The caller must keep the destination and both semaphore mappings alive
+/// until GPU completion; HOST retirement alone does not prove the clear done.
+#[derive(Clone, Copy)]
+pub struct RmClear {
+    pub class: u32,
+    pub dst: u64,
+    pub bytes: u32,
+    pub virtual_dst: bool,
+    pub pipelined: bool,
+    pub completion_va: u64,
+    pub completion_value: u32,
+    pub host_va: u64,
+    pub put_index: u32,
+}
+
+impl RmClear {
+    /// Ampere's non-secure, uncompressed FBMEM case only. Returns dwords.
+    /// Invalid inputs leave the output untouched.
+    pub fn encode(self, out: &mut [u32]) -> Option<usize> {
+        self.encode_element(out, false)
+    }
+
+    /// Deliberate optimization over RM's byte-wide clear: use the eight-byte
+    /// remap emitted by original `uvm_hal_volta_ce_memset_8` (zero pattern).
+    /// Completion, host retirement and launch flags remain the RM sequence.
+    pub fn encode_8byte_zero(self, out: &mut [u32]) -> Option<usize> {
+        self.encode_element(out, true)
+    }
+
+    fn encode_element(self, out: &mut [u32], wide: bool) -> Option<usize> {
+        if out.len() < 24 + usize::from(wide)
+            || self.bytes == 0
+            || self.dst.checked_add(u64::from(self.bytes)).is_none()
+            || (self.completion_va | self.host_va) & 3 != 0
+            || !matches!(self.class, 0xc6b5 | 0xc7b5)
+            || (wide && (self.dst | u64::from(self.bytes)) & 7 != 0)
+        {
+            return None;
+        }
+        let launch = LAUNCH_DMA_REMAP_ENABLE
+            | LAUNCH_DMA_DISABLE_PLC
+            | LAUNCH_DMA_SRC_PITCH
+            | LAUNCH_DMA_DST_PITCH
+            | LAUNCH_DMA_FLUSH_ENABLE
+            | LAUNCH_DMA_SEMAPHORE_ONE_WORD
+            | if self.virtual_dst {
+                0
+            } else {
+                LAUNCH_DMA_DST_PHYSICAL
+            }
+            | if self.pipelined {
+                LAUNCH_DMA_TRANSFER_PIPELINED
+            } else {
+                LAUNCH_DMA_TRANSFER_NON_PIPELINED
+            };
+        let host = host_release_words(self.host_va, self.put_index);
+        let words = [
+            method_inc(0, METHOD_SET_OBJECT, 1),
+            self.class,
+            method_inc(0, METHOD_SET_REMAP_CONST_A, if wide { 2 } else { 1 }),
+            0,
+            method_inc(0, METHOD_SET_REMAP_COMPONENTS, 1),
+            if wide { REMAP_COMPONENTS_8B } else { 4 },
+            method_inc(0, METHOD_SET_DST_PHYS_MODE, 1),
+            PHYS_MODE_LOCAL_FB,
+            method_inc(0, METHOD_OFFSET_OUT_UPPER, 2),
+            (self.dst >> 32) as u32,
+            self.dst as u32,
+            method_inc(0, METHOD_LINE_LENGTH_IN, 1),
+            if wide { self.bytes / 8 } else { self.bytes },
+            method_inc(0, METHOD_SET_SEMAPHORE_A, 3),
+            (self.completion_va >> 32) as u32,
+            self.completion_va as u32,
+            self.completion_value,
+            method_inc(0, METHOD_LAUNCH_DMA, 1),
+            launch,
+            host[0],
+            host[1],
+            host[2],
+            host[3],
+            host[4],
+        ];
+        let mut len = 0;
+        for (index, word) in words.into_iter().enumerate() {
+            if !push_word(out, &mut len, word) {
+                return None;
+            }
+            if wide && index == 3 && !push_word(out, &mut len, 0) {
+                return None;
+            }
+        }
+        Some(len)
+    }
+}
+
 #[inline]
+/// Original NV906F HOST release packet shared by CE and compute submissions.
+/// This retires HOST work only; the caller also waits for its engine semaphore.
+pub fn host_release_words(va: u64, payload: u32) -> [u32; 5] {
+    [
+        method_inc(0, 0x10, 4),
+        (va >> 32) as u32,
+        va as u32,
+        payload,
+        0x0110_0002,
+    ]
+}
+
 fn push_semaphore_release(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u32) -> bool {
     push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3))
         && push_word(out, len, ((sem_va >> 32) as u32) & 0x1_ffff)
@@ -773,6 +884,61 @@ impl Default for AsyncScrubTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rm_clear_rejects_before_writing() {
+        let valid = RmClear {
+            class: 0xc7b5,
+            dst: 0x100000,
+            bytes: 4096,
+            virtual_dst: false,
+            pipelined: false,
+            completion_va: 0x200000,
+            completion_value: 7,
+            host_va: 0x200004,
+            put_index: 3,
+        };
+        for invalid in [
+            RmClear { bytes: 0, ..valid },
+            RmClear {
+                dst: u64::MAX,
+                ..valid
+            },
+            RmClear {
+                completion_va: 1,
+                ..valid
+            },
+            RmClear {
+                host_va: 1,
+                ..valid
+            },
+            RmClear {
+                class: 0xc3b5,
+                ..valid
+            },
+        ] {
+            let mut out = [0xfeedface; 24];
+            assert_eq!(invalid.encode(&mut out), None);
+            assert_eq!(out, [0xfeedface; 24]);
+        }
+        let mut short = [0xfeedface; 23];
+        assert_eq!(valid.encode(&mut short), None);
+        assert_eq!(short, [0xfeedface; 23]);
+        for invalid in [
+            RmClear { dst: 1, ..valid },
+            RmClear {
+                bytes: 4095,
+                ..valid
+            },
+        ] {
+            let mut out = [0xfeedface; 25];
+            assert_eq!(invalid.encode_8byte_zero(&mut out), None);
+            assert_eq!(out, [0xfeedface; 25]);
+        }
+        let mut wide_short = [0xfeedface; 24];
+        assert_eq!(valid.encode_8byte_zero(&mut wide_short), None);
+        assert_eq!(wide_short, [0xfeedface; 24]);
+    }
 
     #[test]
     fn exact_clc3b5_constants_and_headers() {

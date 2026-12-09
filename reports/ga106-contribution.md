@@ -1,0 +1,76 @@
+# GA106 bring-up, memory lifetime, and measured allocation improvements
+
+This series was developed and tested on an RTX 3060 12 GiB (GA106,
+PCI ID `10de:2503`) passed through to a disposable Debian VM with a 256 MiB
+BAR1 aperture and kernel `6.12.115+deb13.1-amd64`. It is not a claim of general
+Ampere, desktop/display, mixed-GPU, or stock-UVM bridge parity.
+
+## Changes
+
+- Rebind the GA10x BAR1 instance block and use the Ampere BAR1 PDB invalidate.
+- Respect explicitly GPU-cacheable system allocations in the Rust UVM path,
+  retaining their backing until checked TLB invalidation and L2 retirement.
+  Uncertain teardown keeps potentially referenced pages and tables until reboot.
+  The stock-UVM bridge remains conservative for system-memory caching.
+- Clear GA106 allocations with a private synchronous SM86 channel. Published
+  but unconfirmed work poisons admission; it never falls back to another engine.
+  Internal contexts use this path only once the clear channel is ready.
+- Clear large boot-time GR buffers with the original GSP memory-utility layout.
+  Flushed nonzero sentinels and uncached readback check completion. Uncertain
+  completion aborts bring-up while retaining the reservation.
+- Read the VBIOS image-chain extent using the original parser semantics and
+  carry the actual copied length through every FWSEC consumer.
+- Refuse VRAM grants after uncertain teardown and when no clearing engine exists,
+  even if heap facts survive a clean GPU shutdown.
+
+## Evidence and measured scope
+
+The JSON reports are historical component comparisons, with their own module
+hashes and commit identifiers; those hashes do not identify the rebased PR module.
+Original-driver instruction oracles use a separately supplied, SHA-pinned
+580.178.04 binary. No proprietary executable or firmware is included.
+The 512-byte clear payload is compiled from the included PTX source; its compiler,
+source hash, and output hash are recorded in `ampere-clear-payload-validation.json`.
+
+Observed on the development series, against stock 620.85.02 with its matching
+userspace (candidate uses 580.178.04 firmware/userspace):
+
+| Workload | Candidate | Stock 620 | Interpretation |
+| --- | ---: | ---: | --- |
+| 256 MiB allocation/free, balanced comparison | 1.01 ms | 2.40 ms | About 58% less time |
+| Complete warm context lifecycle | 260.93 ms | 259.20 ms | About 0.7% more time |
+| First use including module insertion and two context cycles | 2.94 s | 2.44 s | Candidate still slower |
+
+The measured warm compute/transfer suite was close to parity; this does not imply
+every workload is equivalent. Boot-buffer clearing and bounded ROM reading each
+saved about 135 ms against the preceding candidate, in separate balanced tests.
+The private clear-channel setup is included in the first-use measurement.
+These are warm-device module reloads, not physical cold-boot measurements.
+
+Full zero/poison checks, allocation boundary cases, CUDA vector/atomic/graph/VMM,
+pinned transfers, managed memory, and two-process checks passed on the development
+series. Concurrent 3- and 6-second GR kernels did not block allocation clearing.
+GA106-only Rust UVM eagerly maps managed pages; these tests do not establish
+replayable-fault behavior for mixed native/GSP GPUs or the stock-UVM bridge.
+
+The missing-engine regression is tested with the actual extracted production
+dispatch; restoring the old success return makes the test fail. A suspend/resume
+exploit or data leak has not been demonstrated.
+
+## Limitations
+
+The runtime allocation-clear optimization is restricted to GA106 using the 580
+GSP ABI. The L2 retirement path is Ampere-scoped. Kept pages intentionally leak
+until reboot when DMA retirement cannot be confirmed. Retirement can hold the node
+lock through its timeout. Video GPU-cacheability overrides and UserPages caching
+remain outside this series. No CE transfer/PCE-mapping performance gain is claimed.
+
+The VBIOS extent change applies to all FWSEC-booted GSP families, but its hardware
+validation is GA106-only. NVGI/IFR-wrapped PROMs, including A100 PCIe, now obtain
+their base from the IFR header as the original does; that board path has offline
+coverage but no hardware validation here. The parser deliberately refuses a
+zero-length non-last image and an extent beyond the PROM window, where the
+original can loop forever or read beyond the window.
+
+Further performance changes are deferred. The final rebased revision's validation
+and smoke-test results will be recorded in the pull request.

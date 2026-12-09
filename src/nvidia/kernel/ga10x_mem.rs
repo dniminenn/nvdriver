@@ -471,6 +471,18 @@ impl Ga10xMem {
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
     #[inline(never)]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        let pa = self.reserve_uninitialized(size, align)?;
+        if self.fill(pa, 0, fw::align_up(size, 0x1000)).is_err() {
+            self.free(pa, size);
+            return None;
+        }
+        Some(pa)
+    }
+
+    /// Reserve internal VRAM without exposing it. Caller must finish clearing before
+    /// giving the address to GSP or a client; retain it if a GPU clear is unconfirmed.
+    #[inline(never)]
+    pub(crate) fn reserve_uninitialized(&mut self, size: u64, align: u64) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -494,10 +506,6 @@ impl Ga10xMem {
                     self.int_used += (n as u64) << 12;
                     self.int_peak = self.int_peak.max(self.int_used);
                     let pa = self.int_floor + ((i as u64) << 12);
-                    if self.fill(pa, 0, (n as u64) << 12).is_err() {
-                        self.free(pa, size);
-                        return None;
-                    }
                     return Some(pa);
                 }
                 Some(used) => {
@@ -579,7 +587,12 @@ impl Ga10xMem {
         )
     }
 
-    fn update_bar1_root(&self, root: u64, entry: u64, command: Option<VfTlbInvalidate>) -> Result<(), i32> {
+    fn update_bar1_root(
+        &self,
+        root: u64,
+        entry: u64,
+        command: Option<VfTlbInvalidate>,
+    ) -> Result<(), i32> {
         self.wr64(root, entry);
         let Some(command) = command else {
             let _ = self.rd32(root);
@@ -1257,13 +1270,7 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), i32> {
         self.map4k_range_vram_flags_tracked(
-            root,
-            va,
-            phys_start,
-            pages_n,
-            kind,
-            read_only,
-            volatile,
+            root, va, phys_start, pages_n, kind, read_only, volatile,
         )
         .map_err(|(e, _)| e)
     }

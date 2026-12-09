@@ -1,0 +1,30 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+// Owned-allocation experiment: base and length must be 16-byte aligned.
+.visible .entry clear_v4(.param .u64 base, .param .u64 vectors)
+{
+ .reg .pred %p;
+ .reg .b32 %r<5>;
+ .reg .b64 %d<7>;
+ ld.param.u64 %d0, [base];
+ ld.param.u64 %d1, [vectors];
+ mov.u32 %r0, %ctaid.x;
+ mov.u32 %r1, %ntid.x;
+ mov.u32 %r2, %tid.x;
+ mad.lo.u32 %r3, %r0, %r1, %r2;
+ cvt.u64.u32 %d2, %r3;
+ mov.u32 %r4, %nctaid.x;
+ mul.wide.u32 %d3, %r4, %r1;
+loop:
+ setp.ge.u64 %p, %d2, %d1;
+ @%p bra done;
+ shl.b64 %d4, %d2, 4;
+ add.u64 %d5, %d0, %d4;
+ st.global.v4.u32 [%d5], {0, 0, 0, 0};
+ add.u64 %d2, %d2, %d3;
+ bra loop;
+done:
+ ret;
+}

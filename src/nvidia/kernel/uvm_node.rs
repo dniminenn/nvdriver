@@ -6,6 +6,7 @@ use crate::rmapi_node;
 use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::mmu::uflush::{self, CachedMap, CachedMaps};
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
@@ -118,6 +119,31 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// GPU-cached system memory it maps, each allocation held until a retirement confirmed its unmap (`uflush`).
+    cached: KernelVec<CachedMap>,
+    /// A retirement is owed for PTEs already cleared: it is retried by the next unmap, and the tree is not destroyed.
+    l2_pending: bool,
+}
+
+impl CachedMaps for KernelVec<CachedMap> {
+    fn maps(&self) -> &[CachedMap] {
+        self.as_slice()
+    }
+    fn set(&mut self, index: usize, map: CachedMap) {
+        if let Some(slot) = self.as_mut_slice().get_mut(index) {
+            *slot = map;
+        }
+    }
+    fn remove(&mut self, index: usize) {
+        let last = self.len().wrapping_sub(1);
+        if index <= last {
+            self.as_mut_slice().swap(index, last);
+            self.pop();
+        }
+    }
+    fn push(&mut self, map: CachedMap) -> bool {
+        KernelVec::push(self, map).is_some()
+    }
 }
 
 impl SysmemPageTree {
@@ -133,6 +159,8 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            cached: KernelVec::new(),
+            l2_pending: false,
         }
     }
 
@@ -249,6 +277,8 @@ impl SysmemPageTree {
             free_children(page.children);
         }
         self.pages.clear_and_free();
+        self.cached.clear_and_free();
+        self.l2_pending = false;
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -464,6 +494,46 @@ impl SysmemPageTree {
                 cur += PAGE_4K;
             }
         }
+    }
+
+    /// Unmaps `[base, base + length)`, of which the first `cleared` bytes have PTEs, and retires the GPU-cached system
+    /// memory it mapped. On an error the tree is kept: it is never destroyed or reused, and what it mapped stays.
+    fn unmap_retiring(&mut self, base: u64, length: u64, cleared: u64) -> Result<(), NvStatus> {
+        let end = base.saturating_add(length);
+        uflush::begin_unmap(&self.cached, &mut self.l2_pending, base, end);
+        if cleared > 0 {
+            self.unmap_range(base, cleared);
+        }
+        let invalidated = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        let result = uflush::finish_unmap(
+            &mut self.cached,
+            &mut self.l2_pending,
+            &mut rmapi_node::memory_os::KernelOs,
+            self.gpu_id,
+            (base, end),
+            if invalidated {
+                Ok(())
+            } else {
+                Err(nv_rs_core::rmapi::status::TIMEOUT)
+            },
+        );
+        if result.is_err() {
+            self.hold = TreeHold::Kept;
+        }
+        result
+    }
+
+    /// Before the tree goes (its page directory unset): every range it still maps GPU-cached is unmapped and
+    /// retired as by an unmap, and a retirement still owed is retried.
+    fn retire_all(&mut self) -> Result<(), NvStatus> {
+        while let Some(&map) = self.cached.maps().first() {
+            let length = map.end - map.start;
+            self.unmap_retiring(map.start, length, length)?;
+        }
+        if self.l2_pending {
+            self.unmap_retiring(0, 0, 0)?;
+        }
+        Ok(())
     }
 }
 
@@ -799,7 +869,13 @@ impl SemaphorePoolTable {
 
     fn destroy_all(&mut self) {
         for slot in self.pages.iter() {
-            if !slot.cpu.is_null() {
+            // a disowned pool may still be mapped in a kept tree (`disown_all_for_owner`): its pages stay until reboot
+            let kept = self
+                .pools
+                .as_slice()
+                .get(slot.pool as usize)
+                .is_some_and(|pool| pool.active && pool.owner == KEPT_OWNER);
+            if !slot.cpu.is_null() && !kept {
                 unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
             }
         }
@@ -897,6 +973,11 @@ impl Backend for KernelUvmBackend {
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if tree.retire_all().is_err() {
+                // kept as by `keep_gpu_va_space`: the L2 may still write back into what it maps
+                tree.token = 0;
+                return Ok(());
+            }
             tree.destroy();
         }
         Ok(())
@@ -948,7 +1029,7 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, gpu_cacheable)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -960,11 +1041,10 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
             attributes.mapping_type,
             attributes.caching_type,
-            pte_is_video,
+            rmapi_node::uvm_external_cacheable(is_video, gpu_cacheable, tree.gpu_id),
         );
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
@@ -1130,6 +1210,16 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        // cached only with an L2 retirement and a reference held until it confirms the unmap: Force cached included
+        if cached {
+            let map = CachedMap {
+                start: base,
+                end: base + length,
+                token: token_or_vram,
+            };
+            cached = rmapi_node::uvm_sysmem_retirable(gpu_id)
+                && uflush::track_map(&mut tree.cached, &mut rmapi_node::memory_os::KernelOs, map);
+        }
         let result = map_external_host_pages(
             length,
             |start, out| unsafe {
@@ -1144,9 +1234,11 @@ impl Backend for KernelUvmBackend {
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
         if let Err(failure) = result {
-            if failure.mapped_bytes > 0 {
-                tree.unmap_range(base, failure.mapped_bytes);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if tree
+                .unmap_retiring(base, length, failure.mapped_bytes)
+                .is_err()
+            {
+                return Err(Unavailable("system memory L2 retirement failed"));
             }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
@@ -1166,9 +1258,11 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
-            tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.unmap_retiring(base, length, length).is_err() {
+                // va_space keeps the mapping, so its VA is not reused; a retry retires again
+                return Err(Unavailable("system memory L2 retirement failed"));
+            }
         }
         Ok(())
     }
@@ -1820,6 +1914,16 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     }
 }
 
+/// The managed ranges of a file that left kept trees: owned by no file, never freed (`nv_rs_uvm_node_cleanup` too).
+fn disown_managed_ranges_for_owner(owner: usize) {
+    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    for slot in table.iter_mut() {
+        if slot.active && slot.owner == owner {
+            slot.owner = KEPT_OWNER;
+        }
+    }
+}
+
 fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
@@ -2284,6 +2388,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend::default();
         let _ = (&mut *file).release(&mut backend);
+        // a tree the release left (a failed UNSET or retirement ended it early) is kept: it may still be walked or
+        // owe a retirement, and a later file at this address must not find it
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if tree.active && tree.owner == owner {
+                tree.hold = TreeHold::Kept;
+            }
+        }
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let kept = keeps_memory(owner);
         if kept {
@@ -2292,13 +2404,31 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         } else {
             pools.free_all_for_owner(owner);
         }
-        // managed pages go only once unmapped from every tree of the file, a kept one included
-        free_managed_ranges_for_owner(owner, true);
+        if kept {
+            // a kept tree may still map them, and is never unmapped or flushed again: they stay until reboot
+            disown_managed_ranges_for_owner(owner);
+        } else {
+            free_managed_ranges_for_owner(owner, true);
+        }
         if kept {
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             for tree in trees.iter_mut() {
                 if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
                     tree.owner = KEPT_OWNER;
+                    // one kept by a failed retirement still had it, for the retry
+                    tree.token = 0;
+                    // nothing retires a kept tree's cached memory again: out of the registry, so module exit's drain
+                    // cannot free it either
+                    let os = &mut rmapi_node::memory_os::KernelOs;
+                    while let Some(map) = tree.cached.pop() {
+                        if !tree.cached.maps().iter().any(|m| m.token == map.token) {
+                            nv_rs_core::rmapi::memory::OsMemory::abandon_pages(
+                                os,
+                                tree.gpu_id,
+                                map.token,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2327,7 +2457,10 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot, true);
+            // a disowned range stays mapped in a kept tree (`disown_managed_ranges_for_owner`)
+            if !(slot.active && slot.owner == KEPT_OWNER) {
+                free_managed_range_slot(slot, true);
+            }
         }
         drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
@@ -2336,7 +2469,15 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
-            if tree.active {
+            if tree.active && tree.hold == TreeHold::Kept {
+                // module exit does not guarantee the GPU stopped walking it: its tables, their DMA mappings and the
+                // device reference stay until reboot, as its abandoned memory does; only CPU metadata goes
+                for page in tree.pages.iter() {
+                    free_children(page.children);
+                }
+                tree.pages.clear_and_free();
+                tree.cached.clear_and_free();
+            } else if tree.active {
                 tree.destroy();
             } else {
                 for page in tree.pages.iter() {

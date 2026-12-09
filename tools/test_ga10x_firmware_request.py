@@ -463,6 +463,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    vbios_len: usize,
     gmc: bool,
 }
 
@@ -472,7 +473,7 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), vbios_len: 0, gmc: false,
         }
     }
 
@@ -506,7 +507,7 @@ impl Ga10xGsp {
     @LOAD_METHOD@
 }
 
-fn rom_slice(_: *mut u8) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
+fn rom_slice(_: *mut u8, _: usize) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
 
 fn reset(auto: bool, replies: Vec<Reply>) {
     STATE.with(|cell| {

@@ -1,0 +1,106 @@
+{
+  "scope": "Experimental GA106 private compute clear, not a general performance or production-readiness claim",
+  "hardware": {
+    "gpu": "RTX 3060 12 GB GA106",
+    "environment": "PCI passthrough VM, six vCPUs",
+    "kernel": "6.12.115+deb13.1-amd64"
+  },
+  "candidate": {
+    "base": "f6631a8",
+    "module_sha256": "14db3a5218d3be24ae068c472d9b3573ea099d84b568c98e86c3e70df7ee58c8",
+    "userspace": "580.178.04"
+  },
+  "stock": {
+    "driver": "620.85.02",
+    "userspace": "620.85.02"
+  },
+  "allocation_test": {
+    "bytes": 268435456,
+    "cpu_affinity": [
+      2
+    ],
+    "order": "candidate / stock / stock / candidate",
+    "samples_per_leg": 7,
+    "dirty_cycles_per_leg": 20,
+    "rows": [
+      {
+        "stack": "candidate",
+        "allocation_free_ms": 1.00886,
+        "dirty_cycle_ms": 1.7970586000000002,
+        "verified_samples": 7,
+        "all_initial_zero": true,
+        "passed": true
+      },
+      {
+        "stack": "stock620",
+        "allocation_free_ms": 2.406963,
+        "dirty_cycle_ms": 4.232435499999999,
+        "verified_samples": 7,
+        "all_initial_zero": false,
+        "passed": true
+      },
+      {
+        "stack": "stock620",
+        "allocation_free_ms": 2.402111,
+        "dirty_cycle_ms": 4.22624715,
+        "verified_samples": 7,
+        "all_initial_zero": true,
+        "passed": true
+      },
+      {
+        "stack": "candidate",
+        "allocation_free_ms": 1.015494,
+        "dirty_cycle_ms": 1.81275765,
+        "verified_samples": 7,
+        "all_initial_zero": true,
+        "passed": true
+      }
+    ],
+    "mean_of_leg_medians": {
+      "candidate": {
+        "allocation_free_ms": 1.0121769999999999,
+        "dirty_cycle_ms": 1.804908125
+      },
+      "stock620": {
+        "allocation_free_ms": 2.4045370000000004,
+        "dirty_cycle_ms": 4.229341325
+      }
+    },
+    "less_time_percent": {
+      "allocation_free_ms": 57.90553441265409,
+      "dirty_cycle_ms": 57.32413190841248
+    }
+  },
+  "correctness": [
+    "Full-buffer zero and poison verification on all candidate allocation samples",
+    "Repeated dirty allocation/write/synchronize/free loops",
+    "Ten repeated complete context lifecycles per candidate leg, exact host/device round trip",
+    "CUDA graph replay outputs verified",
+    "Small MLP CPU-reference loss and finite decreasing GPU losses",
+    "Separate GEMM process overlaps verified allocation churn; both outputs verified"
+  ],
+  "validation": {
+    "workspace_tests_passed": 2135,
+    "native_compute_fixture": "pass",
+    "module_codegen": "pass",
+    "audit": "pass",
+    "qemu": "pass",
+    "qemu_iommu": "pass",
+    "live_control": "pass",
+    "optional_skips": [
+      "strict stock-module parity ledger unavailable",
+      "GSP620 header fixture unavailable",
+      "GP106 oracle fixture unavailable"
+    ]
+  },
+  "limitations": [
+    "Warm workload comparison; GPU state previously initialized by stock drivers. Cold nvdriver-only attribution remains to test.",
+    "580 and 620 userspace differ; whole-stack comparisons do not attribute every difference to kernel code.",
+    "Context lifecycle remains about 279 ms candidate versus 259 ms stock.",
+    "Single unpaired broader sample: short training workflow about 4 percent quicker; graph replay near parity. No general compute speedup claim.",
+    "Four-second completion timeout quarantines allocations. Very long competing kernels and fault recovery need further validation.",
+    "Only GA106/non-GMC580 scoped; no RTX3080 result.",
+    "Two earlier bring-up failures were corrected: empty promotion entry and incorrect subchannel; the PCAS revision then timed out. Only inline-QMD revision completed successfully."
+  ],
+  "evidence_stage": "Historical component experiment before final integration; see ga106-contribution.md for final scope and validation."
+}

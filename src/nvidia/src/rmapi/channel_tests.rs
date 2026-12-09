@@ -456,7 +456,9 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, offset: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Ok(0xd000_0000 + offset)
     }

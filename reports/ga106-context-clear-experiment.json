@@ -1,0 +1,587 @@
+{
+  "scope": "Warm GA106 context-clear component experiment",
+  "candidate_module_sha256": "be43f6036585aec25ae9076087a431c6be3b9d92b10e8ef91e781898f167b85d",
+  "base_commit": "7fe2e5b",
+  "userspace": {
+    "candidate": "580.178.04",
+    "stock": "620.85.02"
+  },
+  "context_lifecycle": {
+    "order": "candidate/stock/stock/candidate",
+    "cpu_affinity": [
+      2
+    ],
+    "rows": [
+      {
+        "stack": "candidate",
+        "leg": "B1",
+        "cycles": 10,
+        "passed": true,
+        "median": {
+          "create_ms": 224.11151999999998,
+          "work_and_free_ms": 2.8051405000000003,
+          "release_ms": 33.409055,
+          "cycle_ms": 260.84743249999997
+        },
+        "first_cycle": {
+          "create_ms": 265.706869,
+          "work_and_free_ms": 3.256896,
+          "release_ms": 35.561727,
+          "cycle_ms": 304.537831
+        }
+      },
+      {
+        "stack": "stock620",
+        "leg": "A1",
+        "cycles": 10,
+        "passed": true,
+        "median": {
+          "create_ms": 210.998986,
+          "work_and_free_ms": 2.9093595,
+          "release_ms": 45.173432500000004,
+          "cycle_ms": 259.099915
+        },
+        "first_cycle": {
+          "create_ms": 165.302526,
+          "work_and_free_ms": 3.342409,
+          "release_ms": 45.755378,
+          "cycle_ms": 214.416183
+        }
+      },
+      {
+        "stack": "stock620",
+        "leg": "A2",
+        "cycles": 10,
+        "passed": true,
+        "median": {
+          "create_ms": 210.617227,
+          "work_and_free_ms": 3.1491425,
+          "release_ms": 45.592569,
+          "cycle_ms": 259.3098175
+        },
+        "first_cycle": {
+          "create_ms": 156.878576,
+          "work_and_free_ms": 3.363344,
+          "release_ms": 46.052599,
+          "cycle_ms": 206.310614
+        }
+      },
+      {
+        "stack": "candidate",
+        "leg": "B2",
+        "cycles": 10,
+        "passed": true,
+        "median": {
+          "create_ms": 223.920895,
+          "work_and_free_ms": 3.0699895,
+          "release_ms": 33.608140000000006,
+          "cycle_ms": 261.0087145
+        },
+        "first_cycle": {
+          "create_ms": 265.263519,
+          "work_and_free_ms": 3.393238,
+          "release_ms": 36.134221,
+          "cycle_ms": 304.803477
+        }
+      }
+    ]
+  },
+  "suite": {
+    "order": "candidate/stock/stock/candidate",
+    "samples_per_case_per_leg": 7,
+    "torch_threads": 6,
+    "warmup_seconds": 8,
+    "mean_of_leg_medians": {
+      "gemm_4096_fp32": {
+        "unit": "TFLOP/s",
+        "stock620": 7.623009416728328,
+        "candidate": 7.585472309949681,
+        "candidate_delta_percent": -0.49241847578298525
+      },
+      "gemm_4096_tf32": {
+        "unit": "TFLOP/s",
+        "stock620": 13.362284325793349,
+        "candidate": 13.324731194433898,
+        "candidate_delta_percent": -0.2810382599550132
+      },
+      "gemm_4096_fp16": {
+        "unit": "TFLOP/s",
+        "stock620": 26.698010934079058,
+        "candidate": 26.634400989600568,
+        "candidate_delta_percent": -0.23825724184304287
+      },
+      "gemm_4096_bf16": {
+        "unit": "TFLOP/s",
+        "stock620": 26.615387340050365,
+        "candidate": 26.55682030355458,
+        "candidate_delta_percent": -0.22004953656132864
+      },
+      "gemm_8192_fp32": {
+        "unit": "TFLOP/s",
+        "stock620": 9.635018545051548,
+        "candidate": 9.591323453891345,
+        "candidate_delta_percent": -0.4535029274296942
+      },
+      "gemm_8192_fp16": {
+        "unit": "TFLOP/s",
+        "stock620": 27.42739045892977,
+        "candidate": 27.42640751376112,
+        "candidate_delta_percent": -0.0035838085658324026
+      },
+      "vram_copy_256MiB": {
+        "unit": "GB/s",
+        "stock620": 332.125877377899,
+        "candidate": 332.47089346794735,
+        "candidate_delta_percent": 0.10388112265513616
+      },
+      "vram_add_256MiB": {
+        "unit": "GB/s",
+        "stock620": 335.7771237377842,
+        "candidate": 335.7907860535027,
+        "candidate_delta_percent": 0.0040688643605069075
+      },
+      "h2d_pinned_128MiB": {
+        "unit": "GB/s",
+        "stock620": 12.346404589068692,
+        "candidate": 12.31493896588567,
+        "candidate_delta_percent": -0.25485656942493273
+      },
+      "d2h_pinned_128MiB": {
+        "unit": "GB/s",
+        "stock620": 12.755597339661186,
+        "candidate": 12.741621694098576,
+        "candidate_delta_percent": -0.10956480665280655
+      },
+      "h2d_pageable_64MiB": {
+        "unit": "GB/s",
+        "stock620": 11.172265000532771,
+        "candidate": 11.167131402037139,
+        "candidate_delta_percent": -0.04594948737240978
+      },
+      "launch_add_1024_wall": {
+        "unit": "us/op",
+        "stock620": 5.2122915,
+        "candidate": 5.1758225,
+        "candidate_delta_percent": -0.6996730708556886
+      },
+      "graph_replay_add_1024_wall": {
+        "unit": "us/op",
+        "stock620": 9.4742465,
+        "candidate": 9.2590365,
+        "candidate_delta_percent": -2.2715262897160082
+      },
+      "driver_alloc_free_1MiB": {
+        "unit": "us/op",
+        "stock620": 3.5819,
+        "candidate": 3.50725,
+        "candidate_delta_percent": -2.084089449733384
+      }
+    }
+  },
+  "replacement_only_fill_trace": {
+    "contexts": 4,
+    "baseline_ms": 57.651469,
+    "candidate_ms": 3.782198
+  },
+  "boundary_checks": [
+    {
+      "passed": true,
+      "bytes": 1048560,
+      "require_zero": true,
+      "dirty_cycle_ms": 0.20358364999999998,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.127804,
+          "free_ms": 0.035862,
+          "alloc_free_ms": 0.163666,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.118328,
+          "free_ms": 0.024548,
+          "alloc_free_ms": 0.142876,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.114446,
+          "free_ms": 0.021364,
+          "alloc_free_ms": 0.13581,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.118328,
+        "free_ms": 0.024548,
+        "alloc_free_ms": 0.142876
+      }
+    },
+    {
+      "passed": true,
+      "bytes": 1048576,
+      "require_zero": true,
+      "dirty_cycle_ms": 0.20380669999999998,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.13107,
+          "free_ms": 0.036355,
+          "alloc_free_ms": 0.167425,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.126317,
+          "free_ms": 0.024354,
+          "alloc_free_ms": 0.150671,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.114698,
+          "free_ms": 0.020873,
+          "alloc_free_ms": 0.135571,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.126317,
+        "free_ms": 0.024354,
+        "alloc_free_ms": 0.150671
+      }
+    },
+    {
+      "passed": true,
+      "bytes": 1048592,
+      "require_zero": true,
+      "dirty_cycle_ms": 0.20346989999999998,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.126605,
+          "free_ms": 0.035626,
+          "alloc_free_ms": 0.162231,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.118889,
+          "free_ms": 0.024274,
+          "alloc_free_ms": 0.143163,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.115521,
+          "free_ms": 0.020108,
+          "alloc_free_ms": 0.135629,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.118889,
+        "free_ms": 0.024274,
+        "alloc_free_ms": 0.143163
+      }
+    },
+    {
+      "passed": true,
+      "bytes": 268435472,
+      "require_zero": true,
+      "dirty_cycle_ms": 1.82033415,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.988519,
+          "free_ms": 0.086705,
+          "alloc_free_ms": 1.075224,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.958872,
+          "free_ms": 0.081917,
+          "alloc_free_ms": 1.040789,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.954401,
+          "free_ms": 0.083234,
+          "alloc_free_ms": 1.037635,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.958872,
+        "free_ms": 0.083234,
+        "alloc_free_ms": 1.040789
+      }
+    },
+    {
+      "passed": true,
+      "bytes": 536870912,
+      "require_zero": true,
+      "dirty_cycle_ms": 3.39656945,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 1.766014,
+          "free_ms": 0.08684,
+          "alloc_free_ms": 1.852854,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 1.743714,
+          "free_ms": 0.085272,
+          "alloc_free_ms": 1.828986,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 1.74446,
+          "free_ms": 0.08502,
+          "alloc_free_ms": 1.82948,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 1.74446,
+        "free_ms": 0.085272,
+        "alloc_free_ms": 1.82948
+      }
+    }
+  ],
+  "validation": {
+    "workspace_tests_passed": 2135,
+    "module_codegen": "pass",
+    "audit": "pass",
+    "qemu": "pass",
+    "qemu_iommu": "pass",
+    "live_control": "pass",
+    "optional_skips": [
+      "strict stock module ledger",
+      "GSP620 headers",
+      "GP106 oracles"
+    ]
+  },
+  "limitations": [
+    "Warm previously stock-initialized GPU; no cold-start attribution.",
+    "Userspace differs; whole-stack comparison.",
+    "No arbitrary workload parity claim.",
+    "First-use initialization is slower than stock620 in separate load-plus-CUDA-process measurements; warm parity does not cover startup.",
+    "Guard checked by extracted production-code regression, including negative controls; live fault injection not performed.",
+    "Long-kernel progress verified for3s/6s on this GA106 with Rust UVM; mixed-GPU and stock-UVM bridge behavior unclaimed."
+  ],
+  "hardening": {
+    "module_sha256": "7c9c7331ee7daf772e992709b041964f7efd9a36a3daac5632e63b3c0cbae894",
+    "full_validation": "pass, including VRAM admission regression",
+    "negative_controls": "Both removed call-site guards cause regression test failure",
+    "functional_smoke": [
+      "vector add",
+      "atomic reduction",
+      "pinned asynchronous transfer",
+      "managed memory",
+      "CUDA graph",
+      "CUDA VMM",
+      "two-process compute"
+    ],
+    "new_kernel_errors": 0,
+    "overlap_results": [
+      {
+        "passed": true,
+        "allocation_process_seconds": 0.3646723549991293,
+        "worker_running_after_allocation": true,
+        "worker": {
+          "passed": true,
+          "requested_seconds": 3.0,
+          "elapsed_seconds": 3.000125444,
+          "block_elapsed_ns": [
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512,
+            3000000512
+          ]
+        },
+        "allocation": {
+          "passed": true,
+          "mib": 16,
+          "require_zero": true,
+          "dirty_cycle_ms": 2.4655739,
+          "dirty_cycle_iterations": 20,
+          "samples": [
+            {
+              "alloc_ms": 0.196069,
+              "free_ms": 0.046625,
+              "alloc_free_ms": 0.242694,
+              "initial_zero": true
+            },
+            {
+              "alloc_ms": 0.196719,
+              "free_ms": 0.040266,
+              "alloc_free_ms": 0.236985,
+              "initial_zero": true
+            },
+            {
+              "alloc_ms": 0.195662,
+              "free_ms": 0.041548,
+              "alloc_free_ms": 0.23721,
+              "initial_zero": true
+            }
+          ],
+          "median": {
+            "alloc_ms": 0.196069,
+            "free_ms": 0.041548,
+            "alloc_free_ms": 0.23721
+          }
+        }
+      },
+      {
+        "passed": true,
+        "allocation_process_seconds": 0.36485916700075904,
+        "worker_running_after_allocation": true,
+        "worker": {
+          "passed": true,
+          "requested_seconds": 6.0,
+          "elapsed_seconds": 6.00012984,
+          "block_elapsed_ns": [
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000,
+            6000000000
+          ]
+        },
+        "allocation": {
+          "passed": true,
+          "mib": 16,
+          "require_zero": true,
+          "dirty_cycle_ms": 2.4658075,
+          "dirty_cycle_iterations": 20,
+          "samples": [
+            {
+              "alloc_ms": 0.197301,
+              "free_ms": 0.045726,
+              "alloc_free_ms": 0.243027,
+              "initial_zero": true
+            },
+            {
+              "alloc_ms": 0.194309,
+              "free_ms": 0.042981,
+              "alloc_free_ms": 0.23729,
+              "initial_zero": true
+            },
+            {
+              "alloc_ms": 0.193514,
+              "free_ms": 0.050735,
+              "alloc_free_ms": 0.244249,
+              "initial_zero": true
+            }
+          ],
+          "median": {
+            "alloc_ms": 0.194309,
+            "free_ms": 0.045726,
+            "alloc_free_ms": 0.243027
+          }
+        }
+      }
+    ],
+    "allocation256MiB": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": true,
+      "dirty_cycle_ms": 1.7966595,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.9424,
+          "free_ms": 0.075512,
+          "alloc_free_ms": 1.017912,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.932838,
+          "free_ms": 0.076429,
+          "alloc_free_ms": 1.009267,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.929526,
+          "free_ms": 0.080668,
+          "alloc_free_ms": 1.010194,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.93355,
+          "free_ms": 0.078339,
+          "alloc_free_ms": 1.011889,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.928018,
+          "free_ms": 0.077108,
+          "alloc_free_ms": 1.005126,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.926876,
+          "free_ms": 0.074069,
+          "alloc_free_ms": 1.000945,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.930617,
+          "free_ms": 0.074835,
+          "alloc_free_ms": 1.005452,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.930617,
+        "free_ms": 0.076429,
+        "alloc_free_ms": 1.009267
+      }
+    }
+  },
+  "evidence_stage": "Historical component experiment before final integration; see ga106-contribution.md for final scope and validation."
+}

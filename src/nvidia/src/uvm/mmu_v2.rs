@@ -247,11 +247,13 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
 
 /// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
 /// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// `gpu_cacheable` is the allocation's GPU cache attribute; caching Default follows it
+/// (`nvGpuOpsGetExternalAllocVolatility`: VOL = gpuCacheAttrib == UNCACHED).
 #[inline]
 pub const fn decode_external_attrs(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
+    gpu_cacheable: bool,
 ) -> (Protection, bool) {
     let prot = match mapping_type {
         3 => Protection::ReadOnly,
@@ -262,8 +264,8 @@ pub const fn decode_external_attrs(
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        // 0 = Default
+        _ => gpu_cacheable,
     };
     (prot, cached)
 }
@@ -273,6 +275,33 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn external_caching_default_follows_allocation_cacheability() {
+        // nvGpuOpsGetExternalAllocVolatility: Default -> gpuCacheAttrib, ForceUncached -> VOL,
+        // ForceCached -> not VOL, whatever the allocation says.
+        for cacheable in [false, true] {
+            assert_eq!(decode_external_attrs(1, 0, cacheable).1, cacheable);
+            assert!(!decode_external_attrs(1, 1, cacheable).1);
+            assert!(decode_external_attrs(1, 2, cacheable).1);
+        }
+        assert!(matches!(
+            decode_external_attrs(0, 0, true).0,
+            Protection::ReadWriteAtomic
+        ));
+        assert!(matches!(
+            decode_external_attrs(1, 0, false).0,
+            Protection::ReadWriteAtomic
+        ));
+        assert!(matches!(
+            decode_external_attrs(2, 0, false).0,
+            Protection::ReadWrite
+        ));
+        assert!(matches!(
+            decode_external_attrs(3, 0, false).0,
+            Protection::ReadOnly
+        ));
+    }
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {

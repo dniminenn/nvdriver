@@ -7725,9 +7725,8 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
+/* The release of GPU-cacheable system memory, counted. The L2 retirement itself is
+ * gsp_route::ga10x_retire_sysmem_cache, called by the Rust side after this. */
 void nv_rs_rmapi_os_flush_gpu_cache(void)
 {
     nv_rs_rmapi_gpu_cache_flushes++;

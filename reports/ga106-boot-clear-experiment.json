@@ -1,0 +1,218 @@
+{
+  "scope": "GA106, 580.178.04 firmware and userspace; first use after module insertion on warm GPU, not physical cold boot",
+  "baseline_commit": "32bfaac",
+  "candidate_module_sha256": "a0d7239cb9b83a59316a6b96ec660d86ad1a6a928b16581acd1ba2251b1ffbee",
+  "order": [
+    "boot-clear-B1",
+    "guard-A1",
+    "guard-A2",
+    "boot-clear-B2"
+  ],
+  "rows": [
+    {
+      "leg": "boot-clear-B1",
+      "stack": "candidate",
+      "module_load_ms": 63.759059,
+      "load_and_process_ms": 3067.792076,
+      "cycles": {
+        "init_ms": 2369.867229,
+        "total_work_ms": 2932.232836,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 260.177279,
+          "work_and_free_ms": 3.291052,
+          "release_ms": 35.538628,
+          "cycle_ms": 299.021032
+        },
+        "samples": [
+          {
+            "create_ms": 224.13824,
+            "work_and_free_ms": 3.612297,
+            "release_ms": 34.586538,
+            "cycle_ms": 262.352631
+          }
+        ],
+        "median": {
+          "create_ms": 224.13824,
+          "work_and_free_ms": 3.612297,
+          "release_ms": 34.586538,
+          "cycle_ms": 262.352631
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16314637901726
+      }
+    },
+    {
+      "leg": "guard-A1",
+      "stack": "candidate",
+      "module_load_ms": 64.987239,
+      "load_and_process_ms": 3200.782988,
+      "cycles": {
+        "init_ms": 2497.443287,
+        "total_work_ms": 3061.085074,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 263.36739,
+          "work_and_free_ms": 2.692219,
+          "release_ms": 35.686297,
+          "cycle_ms": 301.759078
+        },
+        "samples": [
+          {
+            "create_ms": 224.068657,
+            "work_and_free_ms": 3.325965,
+            "release_ms": 33.438954,
+            "cycle_ms": 260.848603
+          }
+        ],
+        "median": {
+          "create_ms": 224.068657,
+          "work_and_free_ms": 3.325965,
+          "release_ms": 33.438954,
+          "cycle_ms": 260.848603
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16326872302163
+      }
+    },
+    {
+      "leg": "guard-A2",
+      "stack": "candidate",
+      "module_load_ms": 63.579239,
+      "load_and_process_ms": 3216.560482,
+      "cycles": {
+        "init_ms": 2516.711014,
+        "total_work_ms": 3080.852451,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 262.496089,
+          "work_and_free_ms": 3.440666,
+          "release_ms": 35.919852,
+          "cycle_ms": 301.871347
+        },
+        "samples": [
+          {
+            "create_ms": 224.074595,
+            "work_and_free_ms": 3.303966,
+            "release_ms": 33.885584,
+            "cycle_ms": 261.278009
+          }
+        ],
+        "median": {
+          "create_ms": 224.074595,
+          "work_and_free_ms": 3.303966,
+          "release_ms": 33.885584,
+          "cycle_ms": 261.278009
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16340215061927
+      }
+    },
+    {
+      "leg": "boot-clear-B2",
+      "stack": "candidate",
+      "module_load_ms": 64.207398,
+      "load_and_process_ms": 3078.729272,
+      "cycles": {
+        "init_ms": 2376.360858,
+        "total_work_ms": 2942.085969,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 259.529124,
+          "work_and_free_ms": 3.379788,
+          "release_ms": 35.506863,
+          "cycle_ms": 298.427457
+        },
+        "samples": [
+          {
+            "create_ms": 226.917151,
+            "work_and_free_ms": 3.313146,
+            "release_ms": 36.04519,
+            "cycle_ms": 266.291332
+          }
+        ],
+        "median": {
+          "create_ms": 226.917151,
+          "work_and_free_ms": 3.313146,
+          "release_ms": 36.04519,
+          "cycle_ms": 266.291332
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16357001323301
+      }
+    }
+  ],
+  "baseline_mean_ms": 3208.671735,
+  "candidate_mean_ms": 3073.260674,
+  "saved_ms": 135.4110609999998,
+  "less_time_percent": 4.220159373828869,
+  "allocation_256mib": {
+    "passed": true,
+    "mib": 256,
+    "require_zero": true,
+    "dirty_cycle_ms": 1.7975860999999997,
+    "dirty_cycle_iterations": 20,
+    "samples": [
+      {
+        "alloc_ms": 0.947566,
+        "free_ms": 0.081038,
+        "alloc_free_ms": 1.028604,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.930863,
+        "free_ms": 0.077622,
+        "alloc_free_ms": 1.008485,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.92628,
+        "free_ms": 0.078085,
+        "alloc_free_ms": 1.004365,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.929017,
+        "free_ms": 0.076093,
+        "alloc_free_ms": 1.00511,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.945425,
+        "free_ms": 0.076584,
+        "alloc_free_ms": 1.022009,
+        "initial_zero": true
+      }
+    ],
+    "median": {
+      "alloc_ms": 0.930863,
+      "free_ms": 0.077622,
+      "alloc_free_ms": 1.008485
+    }
+  },
+  "validation": {
+    "workspace_tests": 2137,
+    "module_codegen_qemu_iommu_empty_target_live": "PASS",
+    "original_instruction_memset_oracle_cases": 5,
+    "boot_clear_failure_fixture_tests": 5,
+    "cuda_functional": [
+      "vector_add",
+      "atomics",
+      "pinned_async",
+      "managed",
+      "graph",
+      "VMM",
+      "two_process"
+    ],
+    "health": "unchanged taint, no blocked driver tasks"
+  },
+  "limitations": [
+    "Stock620 first-use baseline remains about 2444ms; this does not establish startup parity.",
+    "GSP clear is an optimization beyond the normal stock GA106 allocation path; exact command layout and refusal behavior verified against original instructions.",
+    "Sentinels verify first and last words before publication, not every internal-buffer byte."
+  ]
+}

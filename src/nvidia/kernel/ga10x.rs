@@ -284,6 +284,7 @@ pub(crate) struct Ga10xGpu {
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
+    pub vram_clear: crate::ga10x_objects::clear::State,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -834,6 +835,64 @@ impl Ga10xGpu {
                 Err(EREMOTEIO)
             }
         }
+    }
+
+    /// `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)` (`_nv041575rm`) on this GPU: the
+    /// sysmembar is `kbusSendSysmembarSingle_KERNEL`'s control to GSP-RM (`_nv039551rm`), the cache operations
+    /// CPU register writes under one `GPU_TIMEOUT_DEFAULT`.
+    #[inline(never)]
+    pub(crate) fn evict_sysmem_l2(&mut self) -> Result<(), nv_rs_core::mmu::uflush::FlushError> {
+        use nv_rs_core::mmu::uflush::{evict_sysmem, FlushError, UflushIo};
+        /// `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR`, no parameters.
+        const BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
+        struct Io<'a> {
+            g: &'a mut Ga10xGpu,
+            deadline: u64,
+        }
+        impl UflushIo for Io<'_> {
+            fn sysmembar(&mut self) -> Result<(), FlushError> {
+                self.g
+                    .internal_control(BUS_FLUSH_WITH_SYSMEMBAR, &mut [])
+                    .map_err(|_| FlushError::Sysmembar)
+            }
+            fn read(&mut self, reg: u32) -> u32 {
+                self.g.mem.regs.rd(reg)
+            }
+            fn write(&mut self, reg: u32, value: u32) {
+                self.g.mem.regs.wr(reg, value);
+            }
+            fn start_deadline(&mut self) {
+                self.deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
+            }
+            fn expired(&mut self) -> bool {
+                if ga10x_gsp::now_ns() > self.deadline {
+                    return true;
+                }
+                ga10x_gsp::busy_us(1);
+                false
+            }
+        }
+        let pci = self.pci;
+        let result = evict_sysmem(&mut Io {
+            g: self,
+            deadline: 0,
+        });
+        if let Err(error) = result {
+            let (kind, reg) = match error {
+                FlushError::Sysmembar => (0, 0),
+                FlushError::Timeout(reg) => (1, reg),
+                FlushError::Lost(reg) => (2, reg),
+            };
+            ga10x_gsp::error(
+                pci,
+                b"system memory L2 evict failed (0 sysmembar, 1 timeout, 2 lost; register)\0",
+                kind,
+                u64::from(reg),
+                0,
+                0,
+            );
+        }
+        result
     }
 
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
@@ -1418,12 +1477,14 @@ impl Ga10xGpu {
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
         const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
+        let mut gsp_clear = crate::ga10x_objects::clear::supported(self);
         for i in 0..6 {
             let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), 0x1000);
             self.gr_global_size[IDS[i]] = sz;
             if sz != 0 {
                 let align = u64::from(self.gr_align[ENG[i]]).max(0x1000);
-                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                self.gr_global_pa[IDS[i]] =
+                    crate::ga10x_objects::clear::alloc_boot(self, sz, align, &mut gsp_clear)?;
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -1925,6 +1986,7 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        crate::ga10x_objects::clear::stop(self);
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -2526,6 +2588,13 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
     quarantine_state(gpu_id) != crate::gsp_bringup::PM_QUARANTINE_NONE
 }
 
+/// Refuse new VRAM grants while a clear or firmware DMA may still be in flight.
+/// Quarantine outlives the published GPU pointer, so checking only `get()` would
+/// allow stale heap facts to reopen allocation after an unconfirmed teardown.
+pub(crate) fn vram_grants_blocked(gpu_id: u32) -> bool {
+    dma_quarantined(gpu_id) || get(gpu_id).is_some_and(|g| g.vram_clear.poisoned())
+}
+
 /// Caller holds the RM API node lock.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
@@ -2622,6 +2691,8 @@ mod tests {
         SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 
         assert!(dma_quarantined(gpu_a));
+        assert!(get(gpu_a).is_none());
+        assert!(vram_grants_blocked(gpu_a));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),
@@ -2632,11 +2703,13 @@ mod tests {
 
         // Unaffected GPU remains clean.
         assert!(!dma_quarantined(gpu_b));
+        assert!(!vram_grants_blocked(gpu_b));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_b, false), Ok(()));
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+        assert!(!vram_grants_blocked(gpu_a));
     }
 
     #[test]

@@ -611,25 +611,48 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
 }
 
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
-/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
+/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind, gpu_cacheable)`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u32, u64, u64, u8)> {
+pub(crate) unsafe fn lookup_memory(
+    client: u32,
+    handle: u32,
+) -> Option<(bool, u32, u64, u64, u8, bool)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return None;
         }
         let obj = (&*ptr).classes.memory.find(client, handle)?;
+        let cacheable = nv_rs_core::rmapi::memory::backing_gpu_cacheable(&obj.backing);
         match obj.backing {
             nv_rs_core::rmapi::memory::Backing::System { pages, .. }
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-                Some((false, obj.gpu, pages, obj.size, 0))
+                Some((false, obj.gpu, pages, obj.size, 0, cacheable))
             }
             nv_rs_core::rmapi::memory::Backing::Video {
                 offset, pte_kind, ..
-            } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
+            } => Some((true, obj.gpu, offset, obj.size, pte_kind, cacheable)),
             _ => None,
         }
+    }
+}
+
+/// The caching Default of a UVM external mapping on `mapping_gpu` (`nvGpuOpsGetExternalAllocVolatility`): the
+/// allocation's GPU cache attribute, except that system memory stays volatile on a GPU whose L2 retirement is not
+/// implemented (`gsp_route::ga10x_caches_sysmem`).
+pub(crate) fn uvm_external_cacheable(is_video: bool, gpu_cacheable: bool, mapping_gpu: u32) -> bool {
+    gpu_cacheable && (is_video || uvm_sysmem_retirable(mapping_gpu))
+}
+
+/// Whether `gpu` may hold GPU-cached system memory mapped through UVM at all, whatever the caching type asked: only
+/// where its L2 retirement is implemented (`gsp_route::ga10x_caches_sysmem`).
+pub(crate) fn uvm_sysmem_retirable(gpu: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    return crate::gsp_route::ga10x_caches_sysmem(gpu);
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu;
+        false
     }
 }
 
@@ -2408,6 +2431,23 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     }
 }
 
+/// [`flush_gpu_tlb`] on one GPU, answering whether the invalidate completed. Only an active GSP-RM GPU reports it; one
+/// gone with its DMA quarantined fails; a pre-GSP GPU's is taken as done, and it never maps GPU-cached system memory
+/// (`uvm_sysmem_retirable`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_checked(gpu_id: u32, pdb_phys: u64) -> bool {
+    unsafe {
+        if let Some(ok) = crate::gsp_route::ga10x_flush(gpu_id) {
+            return ok;
+        }
+        if crate::ga10x::dma_quarantined(gpu_id) {
+            return false;
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        true
+    }
+}
+
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
@@ -3596,6 +3636,9 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64, u64, u64, bool)> {
+    if crate::ga10x::vram_grants_blocked(gpu_id) {
+        return None;
+    }
     let (bar1_phys_base, bar1_mapped) = unsafe { modeset_bar1_window(node, gpu_id)? };
     let is_turing_plus = node
         .gpus

@@ -87,7 +87,7 @@ pub fn populate(
 // array with from_fn and then borrowing its bytes can cause LLVM to materialize
 // and move a second array, emitting a forbidden memcpy in the native audit.
 #[inline(always)]
-fn init_words<const N: usize>(storage: &mut core::mem::MaybeUninit<[u32; N]>) -> &mut [u32; N] {
+pub(crate) fn init_words<const N: usize>(storage: &mut core::mem::MaybeUninit<[u32; N]>) -> &mut [u32; N] {
     let ptr = storage.as_mut_ptr().cast::<u32>();
     for i in 0..N {
         // SAFETY: i is within the aligned array's allocated storage.

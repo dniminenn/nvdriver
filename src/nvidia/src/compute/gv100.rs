@@ -3,7 +3,8 @@
 //! original-driver baseline validates the shader, not this submission path.
 //! Callers retain all five mappings, an initialized GR context, FIFO and TSG
 //! ownership through completion or proven hardware quiescence on failure.
-use crate::channels::{method_header, EncodeError, MethodMode};
+use super::{field, zero_words};
+use crate::channels::EncodeError;
 use core::num::NonZeroU32;
 
 pub const CODE: &[u8; 256] = include_bytes!("native_hello_sm70.bin");
@@ -61,13 +62,6 @@ impl Bindings {
         Ok(Validated(self))
     }
 }
-fn field(words: &mut [u32; QMD_WORDS], low: u16, width: u8, value: u32) {
-    let index = usize::from(low / 32);
-    let shift = u32::from(low % 32);
-    let mask = u32::MAX >> (32 - u32::from(width));
-    debug_assert!(shift + u32::from(width) <= 32 && value & !mask == 0);
-    words[index] = (words[index] & !(mask << shift)) | (value << shift);
-}
 
 /// The descriptor requests instruction/constant/data cache invalidation and
 /// a system-memory-barrier release for CPU polling. Those are explicit smoke
@@ -76,9 +70,7 @@ fn field(words: &mut [u32; QMD_WORDS], low: u16, width: u8, value: u32) {
 /// a zero-shared-memory shader; this smoke policy still needs hardware proof.
 pub fn write_qmd(words: &mut [u32; QMD_WORDS], binding: Validated, payload: NonZeroU32) {
     let b = binding.0;
-    for word in words.iter_mut() {
-        *word = core::hint::black_box(0);
-    }
+    zero_words(words);
     for bit in [134, 138, 186, 187, 188, 189, 190, 191, 366, 378] {
         field(words, bit, 1, 1);
     }
@@ -112,9 +104,7 @@ pub fn write_qmd(words: &mut [u32; QMD_WORDS], binding: Validated, payload: NonZ
 /// its CUDA ABI parameter offsets160/168/16c. The zero stack base at28 is not
 /// dereferenced: cuobjdump confirms STACK/LOCAL/SHARED all zero.
 pub fn write_constants(words: &mut [u32; CONSTANT_WORDS], binding: Validated, seed: u32) {
-    for word in words.iter_mut() {
-        *word = core::hint::black_box(0);
-    }
+    zero_words(words);
     words[0] = OUTPUT_WORDS as u32;
     words[1] = 1;
     words[2] = 1;
@@ -132,24 +122,7 @@ pub fn write_pushbuffer(
     binding: Validated,
     subchannel: u8,
 ) -> Result<(), EncodeError> {
-    let object = method_header(MethodMode::Increment, 0, subchannel, 1)?;
-    let shared = method_header(MethodMode::Increment, 0x2a0, subchannel, 2)?;
-    let local = method_header(MethodMode::Increment, 0x7b0, subchannel, 2)?;
-    let qmd = method_header(MethodMode::Increment, 0x2b4, subchannel, 1)?;
-    let signal = method_header(MethodMode::Increment, 0x2bc, subchannel, 1)?;
-    words[0] = object;
-    words[1] = 0xc3c0;
-    words[2] = shared;
-    words[3] = 0;
-    words[4] = 0xfe00_0000;
-    words[5] = local;
-    words[6] = 0;
-    words[7] = 0xff00_0000;
-    words[8] = qmd;
-    words[9] = (binding.0.qmd >> 8) as u32;
-    words[10] = signal;
-    words[11] = 3; // invalidate + schedule
-    Ok(())
+    super::write_pushbuffer(words, binding.0.qmd, 0xc3c0, subchannel)
 }
 pub const fn expected_output(seed: u32, index: u32) -> u32 {
     seed ^ index.wrapping_mul(0x9e37_79b9)

@@ -1,0 +1,80 @@
+{
+  "issue": "VRAM scrub dispatch reports success when no clearing engine exists",
+  "base_commit": "98c1e5b",
+  "scope": "LiveEnginePool missing-engine branch; active native-engine behavior unchanged",
+  "evidence": {
+    "source_trace": [
+      "GA10x publishes heap facts that outlive clean slot teardown.",
+      "Fresh device post_alloc returns None when the GA10x slot is absent; post only rolls back Some(nonzero).",
+      "video_memory grants only after scrub succeeds; on scrub failure it releases scatter metadata and returns the error.",
+      "The previous missing-engine scrub dispatch returned OK."
+    ],
+    "fixture": "Extracted production slot/quarantine/zero_video/modeset and LiveEnginePool scrub method. Clean-ended slot plus stale heap returns INVALID_STATE. Active GSP success, native status passthrough and quarantined fallback refusal pass.",
+    "negative_control": "Restoring only the old missing-engine OK arm causes expected NvStatus(0) versus NvStatus(64) assertion failure."
+  },
+  "change": "Return INVALID_STATE instead of OK when no GSP clearer or native engine handles scrub.",
+  "limitations": [
+    "Suspend/resume exploit sequence and stale allocation CPU mapping not reproduced on hardware.",
+    "This does not claim a demonstrated data leak.",
+    "Pre-GSP active non-GV100 scrub behavior and heap-fact lifecycle cleanup remain outside this fix."
+  ],
+  "validation": {
+    "extracted_production_fixture": "PASS",
+    "mutation_negative_control": "PASS",
+    "full_gate": "PASS",
+    "workspace_tests": 2141,
+    "optional_skips": [
+      "strict parity ledger without stock-kmods layout",
+      "620 header oracle",
+      "GP106 oracles"
+    ],
+    "hardware_cuda": "vector/atomic/pinned/managed/graph/VMM/two-process PASS",
+    "hardware_allocation": {
+      "passed": true,
+      "mib": 256,
+      "require_zero": true,
+      "dirty_cycle_ms": 1.8050983500000002,
+      "dirty_cycle_iterations": 20,
+      "samples": [
+        {
+          "alloc_ms": 0.96023,
+          "free_ms": 0.08479,
+          "alloc_free_ms": 1.04502,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.940998,
+          "free_ms": 0.085157,
+          "alloc_free_ms": 1.026155,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.942184,
+          "free_ms": 0.109373,
+          "alloc_free_ms": 1.051557,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.943823,
+          "free_ms": 0.080086,
+          "alloc_free_ms": 1.023909,
+          "initial_zero": true
+        },
+        {
+          "alloc_ms": 0.935754,
+          "free_ms": 0.084125,
+          "alloc_free_ms": 1.019879,
+          "initial_zero": true
+        }
+      ],
+      "median": {
+        "alloc_ms": 0.942184,
+        "free_ms": 0.08479,
+        "alloc_free_ms": 1.026155
+      }
+    },
+    "health": "unchanged taint 12289, no blocked driver tasks",
+    "review": "Claude read-only review: no blocker"
+  },
+  "module_sha256": "76c8fd6af3d203dc64e13a23c8f69e9add173afa2abe48fb5fa048523ac9abdc"
+}

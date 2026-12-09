@@ -1,0 +1,217 @@
+{
+  "scope": "GA106 580.178.04 firmware/userspace, first use after module insertion on warm GPU; not physical cold boot",
+  "candidate_commit": "777d28f",
+  "baseline_commit": "520067e",
+  "candidate_module_sha256": "54d3148f8c667c6dc6a9c16d8fa4df9568b46d155613b369065c3b0ffe144433",
+  "baseline_module_sha256": "a0d7239cb9b83a59316a6b96ec660d86ad1a6a928b16581acd1ba2251b1ffbee",
+  "order": [
+    "boot-rom-B1",
+    "boot-clear-ROM-A1",
+    "boot-clear-ROM-A2",
+    "boot-rom-B2"
+  ],
+  "rows": [
+    {
+      "leg": "boot-rom-B1",
+      "stack": "candidate",
+      "module_load_ms": 64.199896,
+      "load_and_process_ms": 2924.983171,
+      "cycles": {
+        "init_ms": 2228.43655,
+        "total_work_ms": 2787.773144,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 260.040374,
+          "work_and_free_ms": 2.799496,
+          "release_ms": 36.009628,
+          "cycle_ms": 298.862333
+        },
+        "samples": [
+          {
+            "create_ms": 223.071698,
+            "work_and_free_ms": 3.402206,
+            "release_ms": 32.951669,
+            "cycle_ms": 259.439596
+          }
+        ],
+        "median": {
+          "create_ms": 223.071698,
+          "work_and_free_ms": 3.402206,
+          "release_ms": 32.951669,
+          "cycle_ms": 259.439596
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16894810951573
+      }
+    },
+    {
+      "leg": "boot-clear-ROM-A1",
+      "stack": "candidate",
+      "module_load_ms": 64.244563,
+      "load_and_process_ms": 3077.826472,
+      "cycles": {
+        "init_ms": 2374.908032,
+        "total_work_ms": 2937.389406,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 259.131924,
+          "work_and_free_ms": 3.302714,
+          "release_ms": 35.576975,
+          "cycle_ms": 298.024553
+        },
+        "samples": [
+          {
+            "create_ms": 225.701897,
+            "work_and_free_ms": 3.278973,
+            "release_ms": 34.409126,
+            "cycle_ms": 263.406533
+          }
+        ],
+        "median": {
+          "create_ms": 225.701897,
+          "work_and_free_ms": 3.278973,
+          "release_ms": 34.409126,
+          "cycle_ms": 263.406533
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16908081044168
+      }
+    },
+    {
+      "leg": "boot-clear-ROM-A2",
+      "stack": "candidate",
+      "module_load_ms": 63.715396,
+      "load_and_process_ms": 3063.034043,
+      "cycles": {
+        "init_ms": 2364.71062,
+        "total_work_ms": 2926.419824,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 259.352022,
+          "work_and_free_ms": 3.379561,
+          "release_ms": 35.171882,
+          "cycle_ms": 297.918477
+        },
+        "samples": [
+          {
+            "create_ms": 225.344762,
+            "work_and_free_ms": 3.278682,
+            "release_ms": 34.153222,
+            "cycle_ms": 262.789654
+          }
+        ],
+        "median": {
+          "create_ms": 225.344762,
+          "work_and_free_ms": 3.278682,
+          "release_ms": 34.153222,
+          "cycle_ms": 262.789654
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16921893946712
+      }
+    },
+    {
+      "leg": "boot-rom-B2",
+      "stack": "candidate",
+      "module_load_ms": 64.314846,
+      "load_and_process_ms": 2946.65472,
+      "cycles": {
+        "init_ms": 2248.106262,
+        "total_work_ms": 2809.17195,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 259.304966,
+          "work_and_free_ms": 3.378007,
+          "release_ms": 35.714073,
+          "cycle_ms": 298.41036
+        },
+        "samples": [
+          {
+            "create_ms": 225.31392,
+            "work_and_free_ms": 2.685152,
+            "release_ms": 33.613881,
+            "cycle_ms": 261.62665
+          }
+        ],
+        "median": {
+          "create_ms": 225.31392,
+          "work_and_free_ms": 2.685152,
+          "release_ms": 33.613881,
+          "cycle_ms": 261.62665
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 16934217130100
+      }
+    }
+  ],
+  "baseline_mean_ms": 3070.4302575,
+  "candidate_mean_ms": 2935.8189455,
+  "saved_ms": 134.611312,
+  "less_time_percent": 4.384118859928221,
+  "prom_image_chain": {
+    "base": 0,
+    "bytes": 559104,
+    "expansion_rom_offset": 92672
+  },
+  "validation": {
+    "original_instruction_rom_cases": 19,
+    "workspace_tests": 2141,
+    "module_codegen_qemu_iommu_empty_target_live": "PASS",
+    "firmware_fixture": "Full gate caught old fixture interface; corrected test-only fixture passed18/18 separately. Production module unchanged. Original failing log retained.",
+    "functional_cuda": "vector/atomic/pinned/managed/graph/VMM/two-process PASS",
+    "health": "unchanged taint, no blocked driver tasks"
+  },
+  "limitations": [
+    "Stock620 prior first-use mean about2444ms remains faster.",
+    "Warm performance parity scope is the measured suite, not every application or display/video workload.",
+    "Other chip families have offline ROM coverage only; hardware result is GA106."
+  ],
+  "allocation_256mib": {
+    "passed": true,
+    "mib": 256,
+    "require_zero": true,
+    "dirty_cycle_ms": 1.7963337,
+    "dirty_cycle_iterations": 20,
+    "samples": [
+      {
+        "alloc_ms": 0.939096,
+        "free_ms": 0.107188,
+        "alloc_free_ms": 1.046284,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.938828,
+        "free_ms": 0.086948,
+        "alloc_free_ms": 1.025776,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.941623,
+        "free_ms": 0.078487,
+        "alloc_free_ms": 1.02011,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.934417,
+        "free_ms": 0.080995,
+        "alloc_free_ms": 1.015412,
+        "initial_zero": true
+      },
+      {
+        "alloc_ms": 0.942426,
+        "free_ms": 0.079936,
+        "alloc_free_ms": 1.022362,
+        "initial_zero": true
+      }
+    ],
+    "median": {
+      "alloc_ms": 0.939096,
+      "free_ms": 0.080995,
+      "alloc_free_ms": 1.022362
+    }
+  }
+}

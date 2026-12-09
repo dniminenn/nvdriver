@@ -638,3 +638,5 @@ pub mod arena_tables;
 pub mod pramin;
 pub mod v2_map;
 pub mod vram;
+
+pub mod uflush;

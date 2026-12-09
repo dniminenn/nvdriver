@@ -1,6 +1,16 @@
 use core::num::NonZeroU32;
 use nv_rs_core::compute::gv100::*;
 unsafe extern "C" {
+    fn ampere_clear_oracle(
+        qmd: *mut u32,
+        constants: *mut u32,
+        code: u64,
+        cb: u64,
+        output: u64,
+        completion: u64,
+        bytes: u32,
+        payload: u32,
+    );
     fn native_qmd_oracle(
         qmd: *mut u32,
         constants: *mut u32,
@@ -110,4 +120,86 @@ fn pushbuffer_targets_pcas_signaling_instead_of_legacy_delta_method() {
             0x12f04321 ^ index.wrapping_mul(0x9e3779b9)
         );
     }
+}
+
+#[test]
+fn ampere_clear_matches_vendor_qmd3_schema() {
+    use nv_rs_core::compute::ampere_clear as a;
+    for base in [0x1000_0000, 0x1_0000_0000, 0x1_ffff_ffff_c000] {
+        let b = Bindings {
+            output: 0x10_0000_0000,
+            ..binding(base)
+        };
+        for bytes in [16, 4096, 1 << 20, 256 << 20] {
+            for payload in [1, u32::MAX] {
+                let launch = a::validate(b, bytes).unwrap();
+                let (mut qmd, mut constants) = ([0xa5a5a5a5; 64], [0xa5a5a5a5; 92]);
+                a::write_qmd(&mut qmd, launch, NonZeroU32::new(payload).unwrap());
+                a::write_constants(&mut constants, launch);
+                let (mut expected, mut cb) = ([0; 64], [0; 92]);
+                unsafe {
+                    ampere_clear_oracle(
+                        expected.as_mut_ptr(),
+                        cb.as_mut_ptr(),
+                        b.code,
+                        b.constants,
+                        b.output,
+                        b.completion,
+                        bytes,
+                        payload,
+                    );
+                }
+                assert_eq!(qmd, expected);
+                assert_eq!(constants, cb);
+                let mut push = [0; a::PUSH_WORDS];
+                a::write_pushbuffer(&mut push, launch, NonZeroU32::new(payload).unwrap()).unwrap();
+                // NVIDIA cla06fsubch.h fixes COMPUTE at 1 (0 is 3D).
+                for index in [0, 2, 5, 8, 10] {
+                    assert_eq!((push[index] >> 13) & 7, 1);
+                }
+                assert_eq!(push[1], 0xc7c0);
+                assert_eq!(push[9], 0x806);
+                assert_eq!(push[10], 0x204220c6);
+                assert_eq!(push[11], (b.qmd >> 40) as u32);
+                assert_eq!(push[12], (b.qmd >> 8) as u32);
+                assert_eq!(push[13..], expected);
+            }
+        }
+    }
+}
+#[test]
+fn ampere_clear_rejects_ranges_crossing_control_pages_or_shader_windows() {
+    use nv_rs_core::compute::ampere_clear as a;
+    let b = Bindings {
+        output: 0x10_0000_0000,
+        ..binding(0x1000_0000)
+    };
+    for bytes in [0, 1, 15, 17, (256 << 20) + 16] {
+        assert!(a::validate(b, bytes).is_err());
+    }
+    assert!(a::validate(
+        Bindings {
+            output: b.code - 4096,
+            ..b
+        },
+        8192
+    )
+    .is_err());
+    assert!(a::validate(
+        Bindings {
+            output: 0xfdff_f000,
+            ..b
+        },
+        8192
+    )
+    .is_err());
+    assert!(a::validate(
+        Bindings {
+            output: (1 << 49) - 4096,
+            ..b
+        },
+        8192
+    )
+    .is_err());
+    assert!(a::validate(b, 16).is_ok());
 }

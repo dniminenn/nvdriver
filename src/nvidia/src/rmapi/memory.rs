@@ -2115,9 +2115,10 @@ pub trait OsMemory {
     /// reservation that is neither lazy nor externally managed (`mmuWalkReserveEntries`,
     /// from the memory manager's page-level pools, which are framebuffer memory).
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
-    /// Hardware: the three cache operations the original issues when GPU-cacheable system
-    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Hardware: the cache operations the original issues when GPU-cacheable system memory is
+    /// released (`memdescFree` -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`).
+    /// An error means the GPU's L2 may still hold lines of the pages: they must not be handed back.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus>;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -2411,7 +2412,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -4301,8 +4304,10 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            if gpu_cacheable && os.flush_gpu_cache(object.gpu).is_err() {
+                // dirty lines may still be written back into the pages: never release them
+                os.abandon_pages(object.gpu, pages);
+                return;
             }
             if shared {
                 os.release_shared_pages(pages);
@@ -4524,6 +4529,16 @@ pub fn empty_backing_kind_ok(
     requested.is_ok() && requested == own
 }
 
+/// GPU cache attribute of a backing as the GA10x map paths take it: system memory from
+/// attr2 GPU_CACHEABLE (`memSetSysmemCacheAttrib`), video memory cached, pinned user pages not.
+pub const fn backing_gpu_cacheable(backing: &Backing) -> bool {
+    match *backing {
+        Backing::System { gpu_cacheable, .. } => gpu_cacheable,
+        Backing::Video { .. } => true,
+        _ => false,
+    }
+}
+
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
 /// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
@@ -4698,6 +4713,32 @@ mod tests {
                 shared: false,
             }
         ));
+    }
+
+    #[test]
+    fn backing_gpu_cacheable_follows_the_map_paths() {
+        let system = |gpu_cacheable| Backing::System {
+            pages: 1,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable,
+            kernel_mapped: false,
+            shared: false,
+        };
+        assert!(backing_gpu_cacheable(&system(true)));
+        assert!(!backing_gpu_cacheable(&system(false)));
+        assert!(backing_gpu_cacheable(&Backing::Video {
+            offset: 0,
+            bytes: 0x1000,
+            page: 0x1000,
+            pte_kind: 0,
+            scatter_id: 0,
+        }));
+        assert!(!backing_gpu_cacheable(&Backing::UserPages {
+            lock: 1,
+            pages: 2,
+            writable: true,
+        }));
     }
 
     #[test]

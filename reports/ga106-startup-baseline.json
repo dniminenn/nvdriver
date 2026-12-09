@@ -1,0 +1,155 @@
+{
+  "scope": "First use after module insertion on a warm GPU; no physical cold-boot claim",
+  "candidate_module_sha256": "7c9c7331ee7daf772e992709b041964f7efd9a36a3daac5632e63b3c0cbae894",
+  "candidate_code_commit": "32bfaac",
+  "stock620_version": "620.85.02",
+  "candidate_userspace": "580.178.04",
+  "order": "stock620/candidate/candidate/stock620",
+  "test": "Module insertion plus cuInit and two complete primary-context lifecycles, verified roundtrip; udev execution queue paused during timing",
+  "rows": [
+    {
+      "stack": "stock",
+      "module_load_ms": 1871.004894,
+      "load_and_process_ms": 2447.099609,
+      "cycles": {
+        "init_ms": 46.800259,
+        "total_work_ms": 518.234862,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 163.459611,
+          "work_and_free_ms": 3.269367,
+          "release_ms": 44.902238,
+          "cycle_ms": 211.647129
+        },
+        "samples": [
+          {
+            "create_ms": 209.299022,
+            "work_and_free_ms": 3.280007,
+            "release_ms": 46.002675,
+            "cycle_ms": 258.597568
+          }
+        ],
+        "median": {
+          "create_ms": 209.299022,
+          "work_and_free_ms": 3.280007,
+          "release_ms": 46.002675,
+          "cycle_ms": 258.597568
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 14547750191145
+      },
+      "leg": "A1"
+    },
+    {
+      "stack": "candidate",
+      "module_load_ms": 63.804314,
+      "load_and_process_ms": 3194.295322,
+      "cycles": {
+        "init_ms": 2492.660242,
+        "total_work_ms": 3058.238441,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 262.23908,
+          "work_and_free_ms": 3.342032,
+          "release_ms": 35.951104,
+          "cycle_ms": 301.544504
+        },
+        "samples": [
+          {
+            "create_ms": 225.931895,
+            "work_and_free_ms": 3.313271,
+            "release_ms": 33.764522,
+            "cycle_ms": 263.023332
+          }
+        ],
+        "median": {
+          "create_ms": 225.931895,
+          "work_and_free_ms": 3.313271,
+          "release_ms": 33.764522,
+          "cycle_ms": 263.023332
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 14562717454774
+      },
+      "leg": "B1"
+    },
+    {
+      "stack": "candidate",
+      "module_load_ms": 66.253186,
+      "load_and_process_ms": 3209.368494,
+      "cycles": {
+        "init_ms": 2498.814329,
+        "total_work_ms": 3068.300626,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 265.90703,
+          "work_and_free_ms": 3.420497,
+          "release_ms": 35.596839,
+          "cycle_ms": 304.938149
+        },
+        "samples": [
+          {
+            "create_ms": 226.094786,
+            "work_and_free_ms": 3.319052,
+            "release_ms": 34.112367,
+            "cycle_ms": 263.540113
+          }
+        ],
+        "median": {
+          "create_ms": 226.094786,
+          "work_and_free_ms": 3.319052,
+          "release_ms": 34.112367,
+          "cycle_ms": 263.540113
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 14616905626766
+      },
+      "leg": "B2"
+    },
+    {
+      "stack": "stock",
+      "module_load_ms": 1857.714001,
+      "load_and_process_ms": 2440.105808,
+      "cycles": {
+        "init_ms": 46.221263,
+        "total_work_ms": 519.411029,
+        "passed": true,
+        "first_cycle": {
+          "create_ms": 165.690133,
+          "work_and_free_ms": 3.262636,
+          "release_ms": 45.118673,
+          "cycle_ms": 214.086471
+        },
+        "samples": [
+          {
+            "create_ms": 209.986551,
+            "work_and_free_ms": 3.301765,
+            "release_ms": 44.585421,
+            "cycle_ms": 257.88973
+          }
+        ],
+        "median": {
+          "create_ms": 209.986551,
+          "work_and_free_ms": 3.301765,
+          "release_ms": 44.585421,
+          "cycle_ms": 257.88973
+        },
+        "cycles": 1,
+        "bytes": 2097152,
+        "finished_ns": 14632025123067
+      },
+      "leg": "A2"
+    }
+  ],
+  "matched580_control": "3272.635564 ms total, 589.212667 ms module insertion; single sample, not a paired attribution claim",
+  "replacement_only_staging_profile": {
+    "firmware_request_ms": 153.7679,
+    "dma_allocate_total_ms": 8.264076,
+    "dma_write_total_ms": 5.248002,
+    "scope": "Whole first-use process; instrumentation perturbs total timing; original driver not traced"
+  },
+  "conclusion": "Steady-state parity does not cover startup. Candidate first-use total remains about31 percent slower than stock620."
+}

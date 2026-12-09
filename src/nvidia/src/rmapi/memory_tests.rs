@@ -52,6 +52,9 @@ struct Recorder {
     bytes: BTreeMap<u64, u64>,
     events: Vec<String>,
     flushes: usize,
+    /// What the cache flush answers; `None` = success.
+    flush_error: Option<NvStatus>,
+    shared_released: Vec<OsToken>,
     context_status: u32,
     lock_status: u32,
 }
@@ -217,8 +220,15 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
         self.flushes += 1;
+        self.flush_error.map_or(Ok(()), Err)
+    }
+    fn abandon_pages(&mut self, _: u32, pages: OsToken) {
+        self.events.push(format!("os abandon-pages {pages:x}"));
+    }
+    fn release_shared_pages(&mut self, pages: OsToken) {
+        self.shared_released.push(pages);
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
@@ -1014,4 +1024,70 @@ fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
         None
     );
     assert!(!node.classes.rusd.r620_caller);
+}
+
+fn cacheable_system(shared: bool) -> super::memory::Object {
+    super::memory::Object {
+        client: 0xc1d0_0001,
+        handle: 0x5c00_001c,
+        gpu: 0x0100,
+        size: 0x20_0000,
+        backing: Backing::System {
+            pages: 7,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: true,
+            shared,
+        },
+        p2p: 0,
+        duped: false,
+    }
+}
+
+#[test]
+fn cacheable_system_memory_is_freed_after_a_confirmed_flush() {
+    let mut os = Recorder::default();
+    super::memory::release(&cacheable_system(false), &mut os);
+    assert_eq!(os.flushes, 1);
+    assert_eq!(os.events, ["os kernel-unmap", "os free-pages 7 200 0 0"]);
+}
+
+#[test]
+fn a_failed_flush_abandons_the_pages_instead_of_freeing_them() {
+    for error in [status::TIMEOUT, NvStatus(0xf)] {
+        let mut os = Recorder {
+            flush_error: Some(error),
+            ..Recorder::default()
+        };
+        super::memory::release(&cacheable_system(false), &mut os);
+        assert_eq!(os.flushes, 1);
+        assert_eq!(os.events, ["os kernel-unmap", "os abandon-pages 7"]);
+    }
+}
+
+#[test]
+fn a_failed_flush_keeps_a_shared_allocation_and_its_reference() {
+    let mut os = Recorder {
+        flush_error: Some(status::TIMEOUT),
+        ..Recorder::default()
+    };
+    super::memory::release(&cacheable_system(true), &mut os);
+    assert!(os.shared_released.is_empty());
+    assert_eq!(os.events, ["os kernel-unmap", "os abandon-pages 7"]);
+}
+
+#[test]
+fn uncacheable_system_memory_never_asks_for_a_flush() {
+    let mut os = Recorder {
+        flush_error: Some(status::TIMEOUT),
+        ..Recorder::default()
+    };
+    let mut object = cacheable_system(false);
+    if let Backing::System { gpu_cacheable, .. } = &mut object.backing {
+        *gpu_cacheable = false;
+    }
+    super::memory::release(&object, &mut os);
+    assert_eq!(os.flushes, 0);
+    assert_eq!(os.events, ["os kernel-unmap", "os free-pages 7 200 0 0"]);
 }

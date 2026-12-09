@@ -1,0 +1,213 @@
+{
+ "binary_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+ "executed": [
+  "_nv046777rm 0xaf6e3..0xaf74a",
+  "_nv043710rm"
+ ],
+ "passed": true,
+ "cases": [
+  {
+   "case": "sysmem_default_gpu_cacheable",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 4,
+   "gpu_cache": 0,
+   "p2p_cache": 1,
+   "vol": false,
+   "memdesc_reads": [
+    "+0x74"
+   ],
+   "via_p2p_getter": false,
+   "open_source_vol": false,
+   "matches_open_source": true,
+   "nvdriver_vol": false,
+   "matches_nvdriver": true,
+   "known_gap": false,
+   "selector_ok": true
+  },
+  {
+   "case": "sysmem_default_gpu_uncached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 4,
+   "gpu_cache": 1,
+   "p2p_cache": 0,
+   "vol": true,
+   "memdesc_reads": [
+    "+0x74"
+   ],
+   "via_p2p_getter": false,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "nvdriver_vol": true,
+   "matches_nvdriver": true,
+   "known_gap": false,
+   "selector_ok": true
+  },
+  {
+   "case": "vidmem_default_cached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 1,
+   "gpu_cache": 0,
+   "p2p_cache": 1,
+   "vol": false,
+   "memdesc_reads": [
+    "+0x74"
+   ],
+   "via_p2p_getter": false,
+   "open_source_vol": false,
+   "matches_open_source": true,
+   "nvdriver_vol": false,
+   "matches_nvdriver": true,
+   "known_gap": false,
+   "selector_ok": true
+  },
+  {
+   "case": "vidmem_default_uncached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 1,
+   "gpu_cache": 1,
+   "p2p_cache": 0,
+   "vol": true,
+   "memdesc_reads": [
+    "+0x74"
+   ],
+   "via_p2p_getter": false,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "nvdriver_vol": false,
+   "matches_nvdriver": false,
+   "known_gap": true,
+   "selector_ok": true
+  },
+  {
+   "case": "force_uncached_over_cacheable",
+   "indirect": false,
+   "bar1": false,
+   "caching": 1,
+   "aperture": 4,
+   "gpu_cache": 0,
+   "p2p_cache": 0,
+   "vol": true,
+   "memdesc_reads": [],
+   "via_p2p_getter": false,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "nvdriver_vol": true,
+   "matches_nvdriver": true,
+   "known_gap": false,
+   "selector_ok": true
+  },
+  {
+   "case": "force_cached_over_uncached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 2,
+   "aperture": 4,
+   "gpu_cache": 1,
+   "p2p_cache": 1,
+   "vol": false,
+   "memdesc_reads": [],
+   "via_p2p_getter": false,
+   "open_source_vol": false,
+   "matches_open_source": true,
+   "nvdriver_vol": false,
+   "matches_nvdriver": true,
+   "known_gap": false,
+   "selector_ok": true
+  },
+  {
+   "case": "peer_default_p2p_cached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 2,
+   "gpu_cache": 1,
+   "p2p_cache": 0,
+   "vol": false,
+   "memdesc_reads": [
+    "+0x90",
+    "+0x78"
+   ],
+   "via_p2p_getter": true,
+   "open_source_vol": false,
+   "matches_open_source": true,
+   "selector_ok": true
+  },
+  {
+   "case": "peer_default_p2p_uncached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 2,
+   "gpu_cache": 0,
+   "p2p_cache": 1,
+   "vol": true,
+   "memdesc_reads": [
+    "+0x90",
+    "+0x78"
+   ],
+   "via_p2p_getter": true,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "selector_ok": true
+  },
+  {
+   "case": "indirect_peer_default",
+   "indirect": true,
+   "bar1": false,
+   "caching": 0,
+   "aperture": 4,
+   "gpu_cache": 0,
+   "p2p_cache": 1,
+   "vol": true,
+   "memdesc_reads": [
+    "+0x90",
+    "+0x78"
+   ],
+   "via_p2p_getter": true,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "selector_ok": true
+  },
+  {
+   "case": "bar1_p2p_default",
+   "indirect": false,
+   "bar1": true,
+   "caching": 0,
+   "aperture": 3,
+   "gpu_cache": 0,
+   "p2p_cache": 1,
+   "vol": true,
+   "memdesc_reads": [
+    "+0x90",
+    "+0x78"
+   ],
+   "via_p2p_getter": true,
+   "open_source_vol": true,
+   "matches_open_source": true,
+   "selector_ok": true
+  },
+  {
+   "case": "peer_force_cached",
+   "indirect": false,
+   "bar1": false,
+   "caching": 2,
+   "aperture": 2,
+   "gpu_cache": 1,
+   "p2p_cache": 1,
+   "vol": false,
+   "memdesc_reads": [],
+   "via_p2p_getter": false,
+   "open_source_vol": false,
+   "matches_open_source": true,
+   "selector_ok": true
+  }
+ ]
+}

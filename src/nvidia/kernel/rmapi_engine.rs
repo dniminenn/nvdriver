@@ -6498,7 +6498,9 @@ impl Engine for LiveEnginePool {
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
-            None => status::OK,
+            // Heap facts can outlive a clean GSP shutdown while an fd stays open.
+            // No active clearing engine must never certify an uninitialized grant.
+            None => status::INVALID_STATE,
         }
     }
 

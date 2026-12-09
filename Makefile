@@ -186,6 +186,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_gsp_vbios_extract_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check
@@ -200,6 +201,11 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_rmapi_memory_binary.py
 	cd $(ROOT) && NV_RS_RMAPI_MEMORY_ORACLE=$(ROOT)/target/rmapi/original-rmapi-memory.txt $(CARGO) test -p nv-rs-core --lib rmapi::memory_tests -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_uvm_gpu_ops2_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/check_external_alloc_volatility_binary.py --check
+	cd $(ROOT) && python3 tests/offline/test_external_alloc_volatility_oracle.py
+	cd $(ROOT) && $(REA_PYTHON) tools/check_l2_sysmem_retirement_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gsp_memset_binary.py --check
+	cd $(ROOT) && python3 tests/offline/test_l2_sysmem_retirement_oracle.py
 	cd $(ROOT) && NV_RS_UVM_GPU_OPS2_ORACLE=$(ROOT)/target/uvm/original-gpu-ops2.txt $(CARGO) test -p nv-rs-core --lib uvm::gpu_ops2_tests -- --include-ignored
 
 .PHONY: test-host-adapters test-vm-adapters

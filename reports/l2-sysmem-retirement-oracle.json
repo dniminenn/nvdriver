@@ -1,0 +1,452 @@
+{
+ "binary_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+ "executed": [
+  "_nv041575rm",
+  "_nv041588rm",
+  "_nv041704rm",
+  "_nv041674rm"
+ ],
+ "passed": true,
+ "cases": [
+  {
+   "case": "invalidate_idle",
+   "fixture": "{}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "ok",
+   "matches": true
+  },
+  {
+   "case": "evict_idle",
+   "op": 3,
+   "fixture": "{}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "ok",
+   "matches": true
+  },
+  {
+   "case": "memdesc_sysmem_resolves_target",
+   "target": 0,
+   "aperture": 1,
+   "fixture": "{}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "ok",
+   "matches": true
+  },
+  {
+   "case": "busy_then_idle",
+   "fixture": "{'busy': {458768: 3, 12062464: 2}}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "ok",
+   "matches": true
+  },
+  {
+   "case": "vf_invalidate_timeout",
+   "fixture": "{'stuck': (12062464,), 'timeout_after': 3}",
+   "original_status": 101,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x65"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x3"
+    ]
+   ],
+   "nvdriver_result": "timeout 0xb80f00",
+   "matches": true
+  },
+  {
+   "case": "dirty_flush_timeout",
+   "fixture": "{'stuck': (458768,), 'timeout_after': 3}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0xb80f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x65"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "w",
+     "0xb80f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0xb80f00",
+     "0x0"
+    ]
+   ],
+   "nvdriver_result": "timeout 0x70010",
+   "stricter": "the original goes on to the VF invalidate under the expired timeout and returns its status",
+   "matches": true
+  },
+  {
+   "case": "gpu_lost",
+   "fixture": "{'busy': {458768: 1}, 'lost_after': 1}",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x3"
+    ],
+    [
+     "check-timeout",
+     "0x0"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0xffffffff"
+    ]
+   ],
+   "nvdriver_result": "lost 0x70010",
+   "stricter": "the original returns NV_OK once it marked the GPU lost (OBJGPU 0x918), retiring nothing",
+   "matches": true
+  },
+  {
+   "case": "writeback_only_flushes_dirty",
+   "op": 2,
+   "fixture": "None",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ]
+   ]
+  },
+  {
+   "case": "vf_window_follows_virtual_reg_offset",
+   "vf_offset": 196608,
+   "fixture": "None",
+   "original_status": 0,
+   "original_writes": [
+    "0x70010",
+    "0x30f00"
+   ],
+   "original_events": [
+    [
+     "sysmembar"
+    ],
+    [
+     "set-timeout"
+    ],
+    [
+     "w",
+     "0x70010",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x70010",
+     "0x0"
+    ],
+    [
+     "w",
+     "0x30f00",
+     "0x1"
+    ],
+    [
+     "r",
+     "0x30f00",
+     "0x0"
+    ]
+   ]
+  }
+ ]
+}
