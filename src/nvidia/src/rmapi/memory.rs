@@ -435,7 +435,8 @@ fn resources_for_arch(
                 _ => return Err(status::INVALID_ARGUMENT),
             }
         }
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
+        // memmgrAllocHal_GM107 chooses the kind (memmgrChooseKind_TU102) for system memory too.
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC

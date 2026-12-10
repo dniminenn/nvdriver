@@ -8235,9 +8235,10 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         &mut writes,
     );
     assert_eq!(u32::from_le_bytes(sys_mem[20..24].try_into().unwrap()), 0);
+    // stock 580 returns GENERIC_MEMORY (6) for system memory on Turing+
     assert_eq!(
         u32::from_le_bytes(sys_mem[0x3c..0x40].try_into().unwrap()),
-        0x00
+        0x06
     );
 
     // Dynamic `0x57` MAP_MEMORY_DMA VA allocation must never collide on `handle & 0x3ff`
