@@ -394,7 +394,7 @@ impl VbiosExtent {
     /// window-crossing range without checking.
     pub fn copy_range(&self) -> Result<(u32, usize)> {
         let end = self.base.checked_add(self.size).ok_or(Error::BadLayout)?;
-        if self.size == 0 || !self.size.is_multiple_of(4) || end > VBIOS_MAX_BYTES {
+        if self.size == 0 || !(self.base | self.size).is_multiple_of(4) || end > VBIOS_MAX_BYTES {
             return Err(Error::BadLayout);
         }
         Ok((self.base, self.size as usize))
@@ -3047,6 +3047,19 @@ mod tests {
             expansion_rom_offset: 0,
         };
         assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        // Whole PROM words only: an unaligned base is refused, an aligned range may end at the window's end.
+        let e = VbiosExtent {
+            base: 2,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        let e = VbiosExtent {
+            base: VBIOS_MAX_BYTES - 4,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Ok((VBIOS_MAX_BYTES - 4, 4)));
     }
 
     struct VbiosExtentCase {

@@ -2,7 +2,7 @@
 """Compare the Rust RM clear encoder with original 580 channelFillCePb instructions.
 
 No GPU access. Requires the user's reference binary and a compiled Rust fixture.
-The fixture is tests/offline/rm_ce_clear_fixture.rs; pass its path with --fixture.
+Build tests/offline/rm_ce_clear_fixture.rs and pass the resulting executable with --fixture.
 Only non-secure FBMEM memset with completion is claimed, not channel setup.
 """
 import argparse
