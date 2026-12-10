@@ -266,12 +266,19 @@ const EMPTY: Mirror = Mirror {
     class: 0,
     next: 0,
 };
-const MAX_MIRRORS: usize = 4096;
 const MIRROR_BUCKETS_LEN: usize = 2048;
+/// A CUDA context takes 54, and all GPUs share the table: enough for two GPUs with as many contexts as
+/// `ga10x_objects` has channel groups for (85 each, 9,180 mirrors).
+const MAX_MIRRORS: usize = 16384;
+// hash chains store `slot_index + 1` in a u16
+const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
+
+static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
@@ -1922,10 +1929,16 @@ pub(crate) fn pre(
                 }
             }
         }
+        // SET_INTERLEAVE_LEVEL of a group or channel. As a GSP client, stock CPU-RM sends the control to GSP-RM first
+        // and answers NOT_SUPPORTED for any failure of that RPC (`NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK,
+        // NV_ERR_NOT_SUPPORTED)` in `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL` / `kchannelCtrlCmdSetInterleaveLevel_IMPL`,
+        // the same in the 580.178.04, 615.71.09 and 620.85.02 OGKM source); the level is checked only after it, by
+        // GSP-RM's own `kchangrpSetInterleaveLevel`, whose INVALID_ARGUMENT therefore also reaches the caller as
+        // NOT_SUPPORTED.
         0xa06c_0107 | 0xa06f_0109 if params.len() >= 4 => {
             let req_level = rd(params, 0);
             if req_level > 2 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
+                wr(top, 28, ST_NOT_SUPPORTED);
                 return Some(0);
             }
             let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
@@ -1944,28 +1957,21 @@ pub(crate) fn pre(
             let p = scratch(4);
             wr(p, 0, eff_level);
             let eff_lvl = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(eff_level);
-            match g.rm_control_staged(client, object, cmd, p) {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                r @ Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
-                    }
-                    return None;
+            let r = g.rm_control_staged(client, object, cmd, p);
+            if r == Ok(0) {
+                if let Some(lvl) = eff_lvl {
+                    node.gpu_nice
+                        .reconcile_direct_interleave_write(client, object, lvl);
                 }
-                Ok(st) => {
-                    if st == 0 {
-                        if let Some(lvl) = eff_lvl {
-                            node.gpu_nice
-                                .reconcile_direct_interleave_write(client, object, lvl);
-                        }
-                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
+                crate::rmapi_node::drain_gpu_nice_sync_node(node);
+                wr(top, 28, 0);
+            } else {
+                if is_ga10x_ambiguous_staged(r) {
+                    node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
                 }
+                wr(top, 28, ST_NOT_SUPPORTED);
             }
+            return Some(0);
         }
         0x2080_1210 if params.len() >= 32 => {
             let flags = rd(params, 0);
@@ -4964,6 +4970,17 @@ fn post_alloc(
                     } else {
                         node.gpu_nice.mark_tsg_needs_sync(client, object);
                     }
+                } else if !GPU_NICE_FULL_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    // gpu_nice is full (more processes than it tracks, or several busy GPUs): the group keeps
+                    // GSP-RM's default schedule, as with the stock driver. ponytail: said once per load
+                    crate::ga10x_gsp::note(
+                        g.pci,
+                        b"gpu_nice: no room to track a channel group, it keeps the default schedule (client, object)\0",
+                        u64::from(client),
+                        u64::from(object),
+                        0,
+                        0,
+                    );
                 }
             } else if is_gsp_channel_class(class) && par.class == 0xa06c {
                 let _ = crate::rmapi_node::on_channel_alloc(
@@ -5207,16 +5224,29 @@ fn channel(
 ) -> Result<u32, i32> {
     let l = objs::channel_layout(g);
     if p.len() < l.user_end {
+        trace(
+            b"channel refused: params short (bytes, user_end)\0",
+            p.len() as u32,
+            l.user_end as u32,
+            0,
+            0,
+        );
         return Ok(ST_INVALID_ARGUMENT);
     }
     if g.gmc() && !nv_rs_core::gpu::gsp_gmc::rm_layout::sub_device_id_valid(rd(p, l.sub_device_id))
     {
+        trace(
+            b"channel refused: subDeviceId\0",
+            rd(p, l.sub_device_id),
+            0,
+            0,
+            0,
+        );
         return Ok(ST_INVALID_ARGUMENT);
     }
     let userd_off = rd64(p, l.userd_offset);
-    let userd_h = node
-        .classes
-        .resolve_memory_handle(client, rd(p, l.h_userd_memory));
+    let userd_raw = rd(p, l.h_userd_memory);
+    let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
     let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
     let userd_pa = match userd {
@@ -5226,7 +5256,34 @@ fn channel(
             scatter_id: 0,
             ..
         }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
-        _ => return Ok(ST_INVALID_ARGUMENT),
+        other => {
+            // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
+            let (kind, bytes, scatter) = match other {
+                None => (0, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Video {
+                    bytes, scatter_id, ..
+                }) => (1, bytes, scatter_id),
+                Some(nv_rs_core::rmapi::memory::Backing::Register { .. }) => (2, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::System { .. }) => (3, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Virtual { .. }) => (4, 0, 0),
+                Some(_) => (5, 0, 0),
+            };
+            trace(
+                b"channel refused: USERD (hUserdMemory, resolved, kind, scatter)\0",
+                userd_raw,
+                userd_h,
+                kind,
+                scatter,
+            );
+            trace(
+                b"channel refused: USERD (bytes lo, bytes hi, offset lo, offset hi)\0",
+                bytes as u32,
+                (bytes >> 32) as u32,
+                userd_off as u32,
+                (userd_off >> 32) as u32,
+            );
+            return Ok(ST_INVALID_ARGUMENT);
+        }
     };
     let (mut err_pa, mut err_token, mut err_off, mut err_size, mut err_vram, mut err_mem) =
         (0u64, 0u64, 0u64, 0u64, false, 0u32);
