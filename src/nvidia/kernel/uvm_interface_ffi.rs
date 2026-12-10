@@ -1629,6 +1629,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     if !external_range_fits(offset, size, total_sz) {
                         return NvStatus::INVALID_ARGUMENT.0;
                     }
+                    // These PTEs carry no comptagline, so a compressible surface is refused.
+                    if is_video && nv_rs_core::rmapi::memory::is_turing_compressible_kind(obj_kind) {
+                        return NV_ERR_NOT_SUPPORTED.0;
+                    }
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
                     let peer_id = if is_peer_vram {
