@@ -21,6 +21,7 @@ METHODS = [
     r'^    fn ensure_pd0\(',
     r'^    fn ensure_pd1\(',
     r'^    fn find_pd0\(',
+    r'^    pub fn leaf_kind\(',
     r'^    fn find_pd1\(',
     r'^    fn pd0_slot\(',
     r'^    pub fn map4k_range_vram_flags_tracked\(',
@@ -183,11 +184,39 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
     m.map4k_range_vram_flags_tracked(root, VA, pa, 512, 0x09, false, false).unwrap();
     let pd0 = pd0_of(&m, root, VA);
     let leaf = m.rd64(pd0);
-    // one 64 KiB page of the 2 MiB leaf would need 4 KiB compressible entries
-    assert_eq!(m.unmap4k_range_opt(root, VA, 16, false), Err(EINVAL));
+    // half of a 64 KiB page of the 2 MiB leaf would need 4 KiB compressible entries
+    assert_eq!(m.unmap4k_range_opt(root, VA, 8, false), Err(EINVAL));
     assert_eq!(m.rd64(pd0), leaf);
+    // whole 64 KiB pages split the leaf into 64 KiB entries; the rest keep address and comptagline
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x1_0000, 32, false), Ok(()));
+    let low = m.rd64(pd0);
+    assert_eq!(low & 1, 0);
+    let big = ((low >> 8) & ((1 << 46) - 1)) << 12;
+    for i in 0..32u64 {
+        let want = if (1..3).contains(&i) { 0 } else { compr_pte::vram_pte(pa + i * 0x1_0000, 0x09, false, false) };
+        assert_eq!(m.rd64(big + i * 8), want, "entry {i}");
+    }
+    assert_eq!(m.rd64(pd0 + 8), 0, "no 4 KiB table");
     assert_eq!(m.unmap4k_range_opt(root, VA, 512, false), Ok(()));
-    assert_eq!(m.rd64(pd0), 0);
+    for i in 0..32u64 {
+        assert_eq!(m.rd64(big + i * 8), 0, "entry {i}");
+    }
+    // a sparse range gets its sparse entries back
+    m.map4k_range_vram_flags_tracked(root, VA + 0x20_0000, pa, 512, 0x09, false, false).unwrap();
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x20_0000, 16, true), Ok(()));
+    let big = ((m.rd64(pd0 + 16) >> 8) & ((1 << 46) - 1)) << 12;
+    assert_eq!(m.rd64(big), SPARSE_PTE);
+    assert_eq!(m.rd64(big + 8), compr_pte::vram_pte(pa + 0x1_0000, 0x09, false, false));
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x20_0000, 512, false), Ok(()));
+    // an exhausted allocator leaves the leaf whole
+    m.map4k_range_vram_flags_tracked(root, VA + 0x40_0000, pa, 512, 0x09, false, false).unwrap();
+    let leaf = m.rd64(pd0 + 32);
+    m.budget = Some(0);
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x40_0000, 16, false), Err(ENOMEM));
+    assert_eq!(m.rd64(pd0 + 32), leaf);
+    m.budget = None;
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x40_0000, 512, false), Ok(()));
+    assert_eq!(m.rd64(pd0 + 32), 0);
 
     // 64 KiB entries unmap one by one
     m.map4k_range_vram_flags_tracked(root, VA, pa, 32, 0x08, false, false).unwrap();
@@ -198,6 +227,33 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
     // half of a 64 KiB entry cannot be unmapped
     assert_eq!(m.unmap4k_range_opt(root, VA + 0x1_0000, 8, false), Err(EINVAL));
     assert_ne!(m.rd64(big + 8), 0);
+}
+
+#[test]
+fn leaf_kind_is_the_kind_in_the_entry_at_each_page_size() {
+    let mut m = Mem::new();
+    let root = m.alloc(0x1000, 0x1000).unwrap();
+    assert_eq!(m.leaf_kind(root, VA), None);
+    // 2 MiB leaf, 64 KiB entries, and 4 KiB entries next to a 64 KiB entry
+    m.map4k_range_vram_flags_tracked(root, VA, 0x4000_0000, 512, 0x09, false, false).unwrap();
+    m.map4k_range_vram_flags_tracked(root, VA + 0x20_0000, 0x4020_0000, 32, 0x08, false, false).unwrap();
+    m.map4k_range_vram_flags_tracked(root, VA + 0x24_1000, 0x5000_1000, 2, 0x06, false, false).unwrap();
+    assert_eq!(m.leaf_kind(root, VA), Some(0x09));
+    assert_eq!(m.leaf_kind(root, VA + 0x1f_f000), Some(0x09));
+    assert_eq!(m.leaf_kind(root, VA + 0x20_0000), Some(0x08));
+    assert_eq!(m.leaf_kind(root, VA + 0x21_f000), Some(0x08));
+    assert_eq!(m.leaf_kind(root, VA + 0x22_0000), None);
+    assert_eq!(m.leaf_kind(root, VA + 0x24_0000), None);
+    assert_eq!(m.leaf_kind(root, VA + 0x24_1000), Some(0x06));
+    assert_eq!(m.leaf_kind(root, VA + 0x24_3000), None);
+    assert_eq!(m.leaf_kind(root, VA + 0x40_0000), None);
+    // an uncompressed view of compressible memory, as a kind override maps it, is not compressible
+    m.unmap4k_range_opt(root, VA + 0x24_1000, 1, false).unwrap();
+    assert_eq!(m.leaf_kind(root, VA + 0x24_1000), None);
+    assert_eq!(m.leaf_kind(root, VA + 0x24_2000), Some(0x06));
+    m.unmap4k_range_opt(root, VA, 16, true).unwrap();
+    assert_eq!(m.leaf_kind(root, VA), None);
+    assert_eq!(m.leaf_kind(root, VA + 0x1_0000), Some(0x09));
 }
 
 #[test]

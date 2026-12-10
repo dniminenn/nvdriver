@@ -3830,16 +3830,6 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         };
         aligned.min(dm.mapped_size)
     };
-    // A compressible surface is only unmapped in whole 64 KiB pages: a split would leave 4 KiB entries.
-    if let Some(nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. }) =
-        mem_obj.map(|m| m.backing)
-    {
-        if nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind)
-            && compr_pte::check_span(va_aligned, 0, effective_sz) != nv_rs_core::rmapi::status::OK
-        {
-            return Some(ST_INVALID_ARGUMENT);
-        }
-    }
     let space_id = node
         .classes
         .find_dma_map(client, h_dma, h_mem, va_aligned)
@@ -3854,6 +3844,15 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         va_aligned,
         effective_sz,
     )?;
+    // Pages mapped with a compressible kind are only unmapped in whole 64 KiB pages: a split would
+    // leave 4 KiB entries. The kind is the one in the PTEs, which a kind override sets.
+    if g.mem
+        .leaf_kind(unmap.root, va_aligned)
+        .is_some_and(nv_rs_core::rmapi::memory::is_turing_compressible_kind)
+        && compr_pte::check_span(va_aligned, 0, effective_sz) != nv_rs_core::rmapi::status::OK
+    {
+        return Some(ST_INVALID_ARGUMENT);
+    }
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
         let _ = g.mem.fb_flush();
         let _ = g.mem.tlb_invalidate(unmap.root);

@@ -1092,6 +1092,24 @@ impl Ga10xMem {
         }
     }
 
+    /// The PTE kind `va` is mapped with, from its 2 MiB, 64 KiB or 4 KiB entry; `None` when unmapped.
+    #[inline(never)]
+    pub fn leaf_kind(&self, root: u64, va: u64) -> Option<u8> {
+        let pd0 = self.find_pd0(root, va)?;
+        let slot_off = ((va >> 21) & 0xff) * 16;
+        let table = |pde: u64| ((pde >> 1) & 3 != 0).then_some(((pde >> 8) & ((1 << 46) - 1)) << 12);
+        let low = self.rd64(pd0 + slot_off);
+        let mut entry = low;
+        if (low & 1) == 0 {
+            entry = table(low).map_or(0, |big_pt| self.rd64(big_pt + ((va >> 16) & 0x1f) * 8));
+            if (entry & 1) == 0 {
+                entry = table(self.rd64(pd0 + slot_off + 8))
+                    .map_or(0, |small_pt| self.rd64(small_pt + ((va >> 12) & 0x1ff) * 8));
+            }
+        }
+        ((entry & 1) != 0).then_some((entry >> 56) as u8)
+    }
+
     /// Writes `count` valid video PTEs of one page size at `pt[start_idx..]` from `entry` (every bit but
     /// the address). A compressible kind carries a comptagline per page, so those are written one by one.
     #[inline(never)]
@@ -1716,6 +1734,14 @@ impl Ga10xMem {
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
+                    } else if is_turing_compressible_kind((low >> 56) as u8)
+                        && (pt_idx | chunk) & 0xf == 0
+                    {
+                        // A compressible leaf splits into 64 KiB entries, each with its comptagline.
+                        let big_pt = self.demote_2m_to_64k(pd0, slot_off)?;
+                        for bi in pt_idx >> 4..(pt_idx + chunk) >> 4 {
+                            self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
+                        }
                     } else {
                         let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
