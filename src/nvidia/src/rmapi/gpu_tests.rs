@@ -14732,6 +14732,82 @@ mod pr10_tests {
     }
 
     #[test]
+    fn compressible_vram_is_granted_when_the_engine_scrubs_the_kind() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1083)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(83, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // 64 KiB and 2 MiB pages, COMPR_ANY: granted compressible, scrubbed with that kind.
+        for (handle, page, size) in [(0x4020u32, 2u32, 0x1_0000u64), (0x4021, 3, 0x20_0000)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            p[24..28].copy_from_slice(&((page << 23) | (2 << 12)).to_le_bytes());
+            p[64..72].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    handle,
+                    memory::CLASS_VIDEO,
+                    &mut p,
+                ),
+                0
+            );
+            assert_eq!(u32::from_le_bytes(p[32..36].try_into().unwrap()), 0x08);
+            assert_eq!(
+                (u32::from_le_bytes(p[24..28].try_into().unwrap()) >> 12) & 3,
+                1
+            );
+            assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()) & 3, 2);
+            assert_eq!(eng.scrub_kinds.last().map(|&(_, _, _, k)| k), Some(0x08));
+            assert!(matches!(
+                node.classes.memory.find(cl, handle).map(|m| m.backing),
+                Some(memory::Backing::Video { pte_kind: 0x08, .. })
+            ));
+        }
+        // An uncompressed surface maps through BAR1; a compressible one is refused.
+        let mut plain = [0u8; memory::PARAMS];
+        plain[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        plain[24..28].copy_from_slice(&(2u32 << 23).to_le_bytes());
+        plain[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4022,
+                memory::CLASS_VIDEO,
+                &mut plain,
+            ),
+            0
+        );
+        for (handle, expected) in [(0x4020u32, status::NOT_SUPPORTED.0), (0x4022, 0)] {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, who, 0x4e, &mut top, &mut []),
+                expected,
+                "handle {handle:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn r3_fb_unverified_indices_vid_heap_info_fallback_and_idle_channels_mode1() {
         use crate::rmapi::gpu::fb_info_v2_with_heap;
 

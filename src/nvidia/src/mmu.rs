@@ -635,6 +635,7 @@ pub mod system_os;
 pub mod nbsi_prefix;
 
 pub mod arena_tables;
+pub mod compr_pte;
 pub mod pramin;
 pub mod v2_map;
 pub mod vram;

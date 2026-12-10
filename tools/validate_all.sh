@@ -58,6 +58,7 @@ step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py Tes
 step ga10x_vram_admission python3 tools/test_ga10x_vram_admission.py
 step ga10x_boot_clear python3 tools/test_ga10x_boot_clear.py
 step ga10x_bar1_bind python3 tools/test_ga10x_bar1_bind.py
+step ga10x_compressible_map python3 tools/test_ga10x_compressible_map.py
 step dma_retention python3 tools/test_dma_retention.py
 step uvm_mapping_admission python3 tools/test_uvm_mapping_admission.py
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py

@@ -23,6 +23,7 @@ const CLASS: u32 = 0xc7c0;
 const RING_VA: u64 = 0x1_2000_0000;
 const RING_BYTES: u64 = 0xe000;
 const FB_VA: u64 = 0x10_0000_0000;
+const FB_COMPR_VA: u64 = 0x80_0000_0000;
 const QMD: u64 = 0xa000;
 const CONSTANTS: u64 = 0xb000;
 const CODE: u64 = 0xc000;
@@ -90,6 +91,7 @@ fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(EINVAL);
     }
     let mthd = g.sys.alloc(mthd_size)?;
+    g.mem.comptag_mode = comptag_mode(g);
     let config = GrBootstrap {
         client: CLIENT,
         device: DEVICE,
@@ -105,6 +107,7 @@ fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         ring_bytes: RING_BYTES,
         gpfifo_va: RING_VA + GPFIFO,
         fb_va: FB_VA,
+        fb_compr_va: if g.mem.comptag_mode != 0 { FB_COMPR_VA } else { 0 },
     };
     let mut client_live = false;
     g.vram_clear.stage = CLASS;
@@ -145,6 +148,44 @@ fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         0,
     );
     Ok(())
+}
+
+/// The comptagline mode of `NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (`kgmmuFieldSetKindCompTags_IMPL`
+/// needs one of the two); 0 when GSP-RM reports neither or disables compbit backing.
+#[inline(never)]
+fn comptag_mode(g: &mut Ga10xGpu) -> u8 {
+    let Ok(mut pb) = crate::ga10x_mem::params(40) else {
+        return 0;
+    };
+    let p = &mut pb.get()[..40];
+    if g.internal_control(0x2080_0a1c, p).is_err() {
+        return 0;
+    }
+    let (one, raw, no_backing) = (p[0] != 0, p[2] != 0, p[3] != 0);
+    ga10x_gsp::note(
+        g.pci,
+        b"compression: memory system (one-to-one, raw, compbit backing off, page shift)\0",
+        u64::from(one),
+        u64::from(raw),
+        u64::from(no_backing),
+        u64::from(fw::rd32(p, 24).unwrap_or(0)),
+    );
+    match (no_backing, raw, one) {
+        (true, _, _) => 0,
+        (_, true, _) => crate::ga10x_mem::COMPTAG_RAW,
+        (_, _, true) => crate::ga10x_mem::COMPTAG_ONE_TO_ONE,
+        _ => 0,
+    }
+}
+
+/// Builds the private channel on first use; a failure is logged with `what` and leaves it unavailable.
+#[inline(never)]
+fn ensure_setup(g: &mut Ga10xGpu, what: &'static [u8]) {
+    if g.vram_clear.phase == 0 {
+        if let Err(err) = setup(g) {
+            ga10x_gsp::error(g.pci, what, err as u64, u64::from(g.vram_clear.stage), 0, 0);
+        }
+    }
 }
 
 pub(crate) fn supported(g: &Ga10xGpu) -> bool {
@@ -214,22 +255,50 @@ pub(crate) fn zero(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
     {
         return Err(EINVAL);
     }
-    if g.vram_clear.phase == 0 {
-        if let Err(err) = setup(g) {
-            ga10x_gsp::error(
-                g.pci,
-                b"compute clear: setup unavailable, CPU fallback\0",
-                err as u64,
-                u64::from(g.vram_clear.stage),
-                0,
-                0,
-            );
-        }
-    }
+    ensure_setup(g, b"compute clear: setup unavailable, CPU fallback\0");
     if g.vram_clear.phase != READY {
         return g.mem.zero(phys, bytes);
     }
     submit(g, phys, bytes)
+}
+
+/// What a scrub of a range granted with a compressible kind came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scrub {
+    Done,
+    /// No way to reset compression state here: the caller grants an uncompressed kind instead.
+    Unsupported,
+    Failed,
+}
+
+/// Zeroes a range granted with a compressible kind through `FB_COMPR_VA`, the FB alias of
+/// `memmgrMemUtilsMapFbAlias_GM107` with the kind of `memmgrGetPteKindForScrubber_TU102`. Only a write
+/// through that kind resets compression state; a CPU fill cannot.
+#[inline(never)]
+pub(crate) fn zero_compressible(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Scrub {
+    if g.vram_clear.poisoned() || !supported(g) || (phys | bytes) & 0xffff != 0 {
+        return Scrub::Unsupported;
+    }
+    if bytes == 0 {
+        return Scrub::Done;
+    }
+    if phys
+        .checked_add(bytes)
+        .is_none_or(|end| end > g.mem.info.fb_length & !0xffff)
+    {
+        return Scrub::Failed;
+    }
+    ensure_setup(
+        g,
+        b"compute clear: setup unavailable, no compressible scrub\0",
+    );
+    if g.vram_clear.phase != READY || g.mem.comptag_mode == 0 {
+        return Scrub::Unsupported;
+    }
+    match submit_at(g, FB_COMPR_VA, phys, bytes) {
+        Ok(()) => Scrub::Done,
+        Err(_) => Scrub::Failed,
+    }
 }
 
 /// Internal GR buffers retain the existing clear-before-promote contract. Never
@@ -256,7 +325,13 @@ pub(crate) fn alloc_context(g: &mut Ga10xGpu, bytes: u64) -> Result<u64, i32> {
 }
 
 #[inline(never)]
-fn submit(g: &mut Ga10xGpu, mut phys: u64, mut bytes: u64) -> Result<(), i32> {
+fn submit(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
+    submit_at(g, FB_VA, phys, bytes)
+}
+
+/// Clears `[phys, phys + bytes)` through the framebuffer window at `window` (`FB_VA` or `FB_COMPR_VA`).
+#[inline(never)]
+fn submit_at(g: &mut Ga10xGpu, window: u64, mut phys: u64, mut bytes: u64) -> Result<(), i32> {
     while bytes != 0 {
         let count = bytes.min(256 << 20) as u32;
         let put = (g.vram_clear.put + 1) % 32;
@@ -265,7 +340,7 @@ fn submit(g: &mut Ga10xGpu, mut phys: u64, mut bytes: u64) -> Result<(), i32> {
             Bindings {
                 code: RING_VA + CODE,
                 constants: RING_VA + CONSTANTS,
-                output: FB_VA + phys,
+                output: window + phys,
                 qmd: RING_VA + QMD,
                 completion: RING_VA + COMPLETION,
             },

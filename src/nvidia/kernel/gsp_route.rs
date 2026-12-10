@@ -15,6 +15,7 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::mmu::compr_pte;
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::mem_mapper::{
     classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
@@ -3351,6 +3352,23 @@ fn map_dma_ga10x(
             {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             }
+            // `dmaUpdateVASpace_GM107`: a compressible surface is never mapped with 4 KiB pages, so the
+            // VA, offset and length must all be 64 KiB aligned.
+            let compr =
+                !empty_backing && nv_rs_core::rmapi::memory::is_turing_compressible_kind(kind);
+            if compr
+                && compr_pte::check_span(va, aligned_off, map_len) != nv_rs_core::rmapi::status::OK
+            {
+                crate::ga10x_gsp::error(
+                    g.pci,
+                    b"map_dma: compressible surface needs 64 KiB aligned va, offset, length\0",
+                    va,
+                    aligned_off,
+                    map_len,
+                    0,
+                );
+                return Err((ST_INVALID_ARGUMENT, 0, true));
+            }
             // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
             // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
             let visit_res = if empty_backing {
@@ -3374,6 +3392,12 @@ fn map_dma_ga10x(
                     map_len,
                     |delta, phys, chunk| {
                         if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
+                            return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+                        }
+                        if compr
+                            && compr_pte::check_span(delta, phys, chunk)
+                                != nv_rs_core::rmapi::status::OK
+                        {
                             return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
                         }
                         let chunk_pages = chunk.div_ceil(0x1000);
@@ -3806,6 +3830,16 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         };
         aligned.min(dm.mapped_size)
     };
+    // A compressible surface is only unmapped in whole 64 KiB pages: a split would leave 4 KiB entries.
+    if let Some(nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. }) =
+        mem_obj.map(|m| m.backing)
+    {
+        if nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind)
+            && compr_pte::check_span(va_aligned, 0, effective_sz) != nv_rs_core::rmapi::status::OK
+        {
+            return Some(ST_INVALID_ARGUMENT);
+        }
+    }
     let space_id = node
         .classes
         .find_dma_map(client, h_dma, h_mem, va_aligned)
@@ -7066,6 +7100,20 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
         return Some(false);
     }
     ga10x::get(gpu).map(|g| crate::ga10x_objects::clear::zero(g, phys, bytes).is_ok())
+}
+
+/// Zeroes newly allocated video memory of a GA10x GPU that is granted with a compressible kind, resetting
+/// its compression state. `None`: not a GA10x.
+pub(crate) fn zero_video_compressible(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+) -> Option<crate::ga10x_objects::clear::Scrub> {
+    use crate::ga10x_objects::clear::Scrub;
+    if ga10x::vram_grants_blocked(gpu) {
+        return Some(Scrub::Failed);
+    }
+    ga10x::get(gpu).map(|g| crate::ga10x_objects::clear::zero_compressible(g, phys, bytes))
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

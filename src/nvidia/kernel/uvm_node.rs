@@ -1077,6 +1077,17 @@ impl Backend for KernelUvmBackend {
             };
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
+        // These writers map 4 KiB / 2 MiB pages with no comptagline, and a PITCH or raw view of a
+        // compressible surface would expose compressed bytes: refuse it.
+        if is_video && nv_rs_core::rmapi::memory::is_turing_compressible_kind(obj_pte_kind) {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"compressible-surface".as_ptr(),
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: 0,
+            };
+            return Ok(status::NOT_SUPPORTED);
+        }
         let kind = if is_peer_vram {
             mmu_v2::PTE_KIND_PITCH
         } else if attributes.format_type == 1 {

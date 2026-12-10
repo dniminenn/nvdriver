@@ -1498,6 +1498,8 @@ struct GrBootstrap {
     ring_bytes: u64,
     gpfifo_va: u64,
     fb_va: u64,
+    // Second identity window of the framebuffer with the scrubber kind, 0 when absent.
+    fb_compr_va: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1529,6 +1531,7 @@ fn golden_run(
         ring_bytes: 0,
         gpfifo_va: 0,
         fb_va: 0,
+        fb_compr_va: 0,
     };
     gr_bootstrap(
         g, main, patch, ctx, inst, userd, chid, mthd, mthd_size, client, &config,
@@ -1649,6 +1652,17 @@ fn gr_bootstrap(
         )?;
         g.mem
             .map4k_range_vram(root, config.fb_va, 0, g.mem.info.fb_length >> 12, 0)?;
+        if config.fb_compr_va != 0 {
+            // memmgrMemUtilsMapFbAlias_GM107: the FB aliased with memmgrGetPteKindForScrubber_TU102's
+            // kind, in whole 64 KiB pages.
+            g.mem.map4k_range_vram(
+                root,
+                config.fb_compr_va,
+                0,
+                (g.mem.info.fb_length & !0xffff) >> 12,
+                nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC,
+            )?;
+        }
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {

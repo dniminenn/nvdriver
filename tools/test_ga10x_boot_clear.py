@@ -193,7 +193,7 @@ def main():
  production=(root/'src/nvidia/kernel/ga10x_clear.rs').read_text()
  body=extract_item(production,r'^pub\(crate\) fn alloc_boot\(')
  supported=extract_item(production,r'^pub\(crate\) fn supported\(')
- submit=extract_item(production,r'^fn submit\(')
+ submit=extract_item(production,r'^fn submit\(')+'\n'+extract_item(production,r'^fn submit_at\(')
  with tempfile.TemporaryDirectory() as t:
   src=Path(t)/'boot_clear.rs';binary=Path(t)/'boot_clear_tests';src.write_text(FIXTURE.replace('@ALLOC@',body))
   subprocess.run([a.rustc,'--edition=2021','--test','-Dwarnings',str(src),'-o',str(binary)],check=True,timeout=60)
