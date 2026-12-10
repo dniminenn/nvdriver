@@ -1684,6 +1684,7 @@ fn gr_bootstrap(
             off += 0x1000;
         }
     }
+    g.mem.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
