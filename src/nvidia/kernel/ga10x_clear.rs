@@ -295,7 +295,17 @@ fn submit(g: &mut Ga10xGpu, mut phys: u64, mut bytes: u64) -> Result<(), i32> {
         // GP_PUT may expose work before the doorbell: fail closed from here.
         g.vram_clear.phase = POISONED;
         g.mem.wr32(g.vram_clear.userd + 0x8c, put);
-        g.mem.fb_flush()?;
+        // A failed flush cannot withdraw GP_PUT; the completion poll decides.
+        if let Err(err) = g.mem.fb_flush() {
+            ga10x_gsp::error(
+                g.pci,
+                b"compute clear: GP_PUT flush failed, polling completion (errno, phys, seq, put)\0",
+                err as u64,
+                phys,
+                u64::from(seq),
+                u64::from(put),
+            );
+        }
         // GA100 HAL: PF virtualRegPhysOffset 0xb80000 + DOORBELL 0x30090.
         g.mem.regs.wr(0xbb_0090, g.vram_clear.token);
         let done = ga10x_gsp::poll_busy(ga10x_gsp::GPU_TIMEOUT_US, || {
