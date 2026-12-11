@@ -644,6 +644,156 @@ impl VfTlbInvalidate {
     }
 }
 
+/// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
+/// `Ga10xMem` stays on the generic invalidate.
+///
+/// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
+/// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
+/// family stay generic. The root write rebinds only for `Ampere`
+/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1Invalidate {
+    AllPdbs = 0,
+    Turing = 1,
+    Ampere = 2,
+}
+
+type Bar1Result = core::result::Result<(), i32>;
+
+impl Bar1Invalidate {
+    /// One arch dispatch for the root write and any later BAR1 invalidate.
+    pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match chip.arch_family() {
+            Some(ArchFamily::Turing) => Self::Turing,
+            // GA100 (implementation 0) keeps the generic invalidate. GA10x does not.
+            Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
+            _ => Self::AllPdbs,
+        }
+    }
+
+    /// Invalidates BAR1 translations without rebinding the instance block.
+    pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
+        let command = match self {
+            Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
+            Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+        };
+        command.issue(
+            || io.invalidate_wait(),
+            |reg, value| io.write_reg(reg, value),
+        )
+    }
+
+    /// Reject a saved Turing or GA10x root if either DWORD reads as all ones.
+    pub const fn root_entry_readable(self, entry: u64) -> bool {
+        match self {
+            Self::AllPdbs => true,
+            Self::Turing | Self::Ampere => {
+                entry as u32 != u32::MAX && (entry >> 32) as u32 != u32::MAX
+            }
+        }
+    }
+
+    fn update_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        entry: u64,
+        fb_len: u64,
+    ) -> Bar1Result {
+        io.write_root(root, entry);
+        // Drain the PRAMIN writes before rebinding or invalidating.
+        if self == Self::AllPdbs {
+            let _ = io.read_fb32(root);
+        } else if io.read_root(root) != entry {
+            return Err(EIO);
+        }
+        if matches!(self, Self::Ampere) {
+            rebind_bar1(io, root, fb_len)?;
+        }
+        self.issue(io, root)
+    }
+
+    /// Restore the old root if either installation or verification fails.
+    /// Return the original error and the rollback result separately.
+    pub fn replace_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        old: u64,
+        new: u64,
+        fb_len: u64,
+        verify: impl FnOnce() -> Bar1Result,
+    ) -> core::result::Result<(), (i32, Bar1Result)> {
+        if let Err(e) = self
+            .update_bar1_root(io, root, new, fb_len)
+            .and_then(|()| verify())
+        {
+            return Err((e, self.update_bar1_root(io, root, old, fb_len)));
+        }
+        Ok(())
+    }
+}
+
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
+/// Re-fetch the enabled video-memory instance block, which must name this PDB.
+fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
+    const BLOCK: u32 = 0xb8_0f40;
+    let value = io.read_reg(BLOCK);
+    let block = u64::from(value & 0x0fff_ffff) << 12;
+    if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
+        return Err(EIO);
+    }
+    let pdb = (u64::from(io.read_fb32(block + 0x204)) << 32)
+        | u64::from(io.read_fb32(block + 0x200) & 0xffff_f000);
+    if pdb != root {
+        return Err(EIO);
+    }
+    // A prior timed-out bind may still be pending when rollback gets here.
+    wait_bind_idle(io)?;
+    io.write_reg(BLOCK, value);
+    io.flush_writes();
+    wait_bind_idle(io)
+}
+
+fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
+    const STATUS: u32 = 0xb8_0f50;
+    let mut pri = false;
+    let done = io.poll_bind(|| {
+        let status = io.read_reg(STATUS);
+        pri = crate::gpu::gr_golden::is_pri_error(status);
+        pri || status & 3 == 0
+    });
+    if pri {
+        Err(EIO)
+    } else if done {
+        Ok(())
+    } else {
+        Err(ETIMEDOUT)
+    }
+}
+
+/// Mockable BAR1 root write, instance-block bind, and invalidate.
+pub trait Bar1RootIo {
+    fn read_reg(&self, reg: u32) -> u32;
+    fn write_reg(&self, reg: u32, value: u32);
+    /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
+    fn flush_writes(&self);
+    fn read_fb32(&self, addr: u64) -> u32;
+    fn read_root(&self, addr: u64) -> u64;
+    fn write_root(&self, addr: u64, entry: u64);
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
+    fn invalidate_wait(&self) -> Bar1Result;
+}
+
+#[cfg(test)]
+#[path = "ga10x_gsp_bar1_tests.rs"]
+mod bar1_tests;
+
 /// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
 /// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
 pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
