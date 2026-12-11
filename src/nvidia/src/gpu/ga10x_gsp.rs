@@ -1937,8 +1937,11 @@ fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
                 .ok_or(Error::Truncated)?
                 & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
-                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                let rev = rd16(rom, n.checked_add(4).ok_or(Error::Truncated)?)?;
+                if npde_revision_supported(u32::from(rev)) {
+                    size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                    last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                }
             }
             Ok((size, kind, last))
         })();
@@ -5756,6 +5759,35 @@ mod tests {
             Err(Error::Truncated)
         ));
         assert!(parse_fwsec(&prom, &v).is_ok());
+    }
+
+    #[test]
+    fn fwsec_npde_revisions_match_extent_discovery() {
+        for (rev, size) in [(0x100, 0x8000), (0x101, 0x8000), (0x102, 0x1_0000)] {
+            let mut rom = rom_with_fwsec();
+            rom_image(&mut rom, 0, 0x80, 0, true, Some((rev, 0x14, 0x40, 0x80)));
+            let (extent, reads) = extent_of(&rom);
+            let extent =
+                extent.unwrap_or_else(|e| panic!("rev {rev:#x}: {e:?}, reads {reads:#x?}"));
+            assert_eq!(extent.size, size, "rev {rev:#x}");
+            assert_eq!(find_fwsec(&rom).unwrap().image0_size, size, "rev {rev:#x}");
+        }
+    }
+
+    #[test]
+    fn fwsec_parser_uses_the_discovered_copy_boundary() {
+        let mut rom = rom_with_fwsec();
+        rom_image(&mut rom, 0, 0x80, 0, true, Some((0x101, 0x14, 0x40, 0x80)));
+        let extent = extent_of(&rom).0.unwrap();
+        let (base, bytes) = extent.copy_range().unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert_eq!(copied.len(), 0x8000);
+        assert!(find_fwsec(copied).is_ok());
+
+        wr32(&mut rom, 0x306, 0x7ff0).unwrap();
+        wr32(&mut rom, 0x7ff0, 44 << 16 | 3 << 8 | 1).unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert!(find_fwsec(copied).is_err());
     }
 
     #[test]
