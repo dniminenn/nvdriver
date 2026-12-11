@@ -34,7 +34,7 @@ mod ga10x_objects { pub mod clear {
     }
 }}
 struct Info { heap_base: u64 }
-struct Mem { info: Info, client_last: u64 }
+struct Mem { info: Info, client_base: u64, client_last: u64 }
 struct Ga10xGpu { mem: Mem, vram_clear: ga10x_objects::clear::State }
 static CLEAR_CALLS: AtomicU32 = AtomicU32::new(0);
 static BAR_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -98,7 +98,7 @@ fn stale_heap_never_reopens_grants_during_uncertain_dma() {
     let mut node = Node { gpus: Gpus { facts: Facts { boot0: 0x17000000,
         video: Some(Video { base: 0x200000, last: 0xffffff }) } } };
     let mut gpu = Ga10xGpu { mem: Mem { info: Info { heap_base: 0x400000 },
-        client_last: 0xffffff }, vram_clear: ga10x_objects::clear::state(false) };
+        client_base: 0x600000, client_last: 0xffffff }, vram_clear: ga10x_objects::clear::state(false) };
     // The same stale heap and valid BAR1 remain available throughout this test.
     for mode in 0..3 {
         match mode {
@@ -119,7 +119,7 @@ fn stale_heap_never_reopens_grants_during_uncertain_dma() {
     gpu.vram_clear = ga10x_objects::clear::state(false);
     ga10x::active(&mut gpu);
     assert_eq!(gsp_route::zero_video(7, 0x200000, 0x1000), Some(true));
-    assert_eq!(unsafe { modeset_vram_window(&mut node, 7) }.unwrap().0, 0x400000);
+    assert_eq!(unsafe { modeset_vram_window(&mut node, 7) }.unwrap().0, 0x600000);
     assert_eq!(CLEAR_CALLS.load(Ordering::Relaxed), 1);
     let mut pool = LiveEnginePool { native: None };
     assert_eq!(pool.scrub_video_memory(7, 0x200000, 0x1000, &()), status::OK);

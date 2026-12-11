@@ -138,14 +138,17 @@ def main():
     ffi += "\n" + extract_item(kernel, r"^fn retire_dma_record\(")
     source = (root / "kernel-open/nvidia/rmapi_node.c").read_text()
     items = {
-        "@ABANDON@": r"^void nv_rs_rmapi_os_abandon_pages\(u64 token\)\n",
-        "@ADMIT@": r"^static u32 nv_rs_rmapi_dma_can_admit_range_peers_locked\(",
-        "@SYNC@": r"^static void nv_rs_dma_sync_range\(",
-        "@ABANDON_MAP@": r"^static void nv_rs_dma_abandon_map\(",
+        "@ABANDON@": [
+            r"^static void nv_rs_rmapi_abandon_pages_locked\(u64 token\)\n",
+            r"^void nv_rs_rmapi_os_abandon_pages\(u64 token\)\n",
+        ],
+        "@ADMIT@": [r"^static u32 nv_rs_rmapi_dma_can_admit_range_peers_locked\("],
+        "@SYNC@": [r"^static void nv_rs_dma_sync_range\("],
+        "@ABANDON_MAP@": [r"^static void nv_rs_dma_abandon_map\("],
     }
     body = C
-    for marker, pattern in items.items():
-        body = body.replace(marker, extract_item(source, pattern))
+    for marker, patterns in items.items():
+        body = body.replace(marker, "\n".join(extract_item(source, p) for p in patterns))
     body = body.replace(
         "@SYNC_CTX@", extract_item(source, r"^struct nv_rs_dma_sync_ctx (?=\{)") + ";"
     )

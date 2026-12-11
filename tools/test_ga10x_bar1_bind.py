@@ -74,7 +74,7 @@ def main():
     args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]
     bind=extract_item((root/'src/nvidia/kernel/ga10x_mem.rs').read_text(),r'^    fn rebind_bar1\(')
-    pri=extract_item((root/'src/nvidia/src/gpu/gr_golden.rs').read_text(),r'^pub const fn is_pri_error\(')
+    pri=extract_item((root/'src/nvidia/src/gpu/bar0_poll.rs').read_text(),r'^pub const fn is_pri_fault_word\(').replace('is_pri_fault_word','is_pri_error')
     with tempfile.TemporaryDirectory() as tmp:
         src=Path(tmp)/'bind.rs'; binary=Path(tmp)/'bind-tests'
         src.write_text(FIXTURE.replace('@PRI@',pri).replace('@REBIND@',bind))
