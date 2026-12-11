@@ -24,6 +24,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
+    fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -623,21 +624,61 @@ impl Ga10xMem {
         )
     }
 
-    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
+    fn update_bar1_root(
+        &self,
+        root: u64,
+        entry: u64,
+        command: Option<VfTlbInvalidate>,
+    ) -> Result<(), i32> {
         self.wr64(root, entry);
-        if !turing {
+        let Some(command) = command else {
             let _ = self.rd32(root);
             return self.tlb_invalidate(0);
-        }
+        };
 
         // Drain the PRAMIN writes and verify the root before invalidating BAR1.
         if self.rd64(root) != entry {
             return Err(EIO);
         }
-        VfTlbInvalidate::TuringBar1(root).issue(
+        if matches!(command, VfTlbInvalidate::AmpereBar1(_)) {
+            self.rebind_bar1()?;
+        }
+        command.issue(
             || self.invalidate_wait(),
             |reg, value| self.regs.wr(reg, value),
         )
+    }
+
+    /// CPU-side bind from kbusBar1InstBlkBind_TU102 (_nv039291rm).
+    /// The firmware owns this block; verify its PDB before re-fetching it.
+    fn rebind_bar1(&self) -> Result<(), i32> {
+        const BLOCK: u32 = 0xb8_0f40;
+        const STATUS: u32 = 0xb8_0f50;
+        let value = self.regs.rd(BLOCK);
+        let block = u64::from(value & 0x0fff_ffff) << 12;
+        if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > self.info.fb_length {
+            return Err(EIO);
+        }
+        let pdb = (u64::from(self.rd32(block + 0x204)) << 32)
+            | u64::from(self.rd32(block + 0x200) & 0xffff_f000);
+        if pdb != self.info.bar1_pde {
+            return Err(EIO);
+        }
+        self.regs.wr(BLOCK, value);
+        unsafe { nv_rs_pci_context_wc_flush() };
+        let mut read_failed = false;
+        let done = crate::ga10x_gsp::poll_busy(200_000, || {
+            let status = self.regs.rd(STATUS);
+            read_failed = nv_rs_core::gpu::gr_golden::is_pri_error(status);
+            read_failed || status & 3 == 0
+        });
+        if read_failed {
+            Err(EIO)
+        } else if done {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
     }
 
     // ---- page-table entries ----
@@ -706,7 +747,10 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let arch = chip.arch_family();
+        let turing = arch == Some(ArchFamily::Turing);
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -725,6 +769,15 @@ impl Ga10xMem {
             return Err(EINVAL);
         };
         let root = self.info.bar1_pde;
+        let command = match arch {
+            Some(ArchFamily::Turing) => Some(VfTlbInvalidate::TuringBar1(root)),
+            // GA100 retains its existing path. GA10x needs the CPU-side bind
+            // followed by the architecture-specific BAR1 PDB invalidate.
+            Some(ArchFamily::Ampere) if chip.implementation != 0 => {
+                Some(VfTlbInvalidate::AmpereBar1(root))
+            }
+            _ => None,
+        };
         let old = self.rd64(root);
         if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
             crate::ga10x_gsp::error(
@@ -786,10 +839,10 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let r = self
-            .update_bar1_root(root, entry, turing)
+            .update_bar1_root(root, entry, command)
             .and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
-            let rollback = self.update_bar1_root(root, old, turing);
+            let rollback = self.update_bar1_root(root, old, command);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);

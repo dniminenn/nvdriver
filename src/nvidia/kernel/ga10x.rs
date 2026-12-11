@@ -1872,8 +1872,7 @@ impl Ga10xGpu {
                 0,
             );
         }
-        self.mem
-            .bar1_identity(arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing))?;
+        self.mem.bar1_identity(self.boot_id())?;
         self.sys.open(self.pci)?;
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
