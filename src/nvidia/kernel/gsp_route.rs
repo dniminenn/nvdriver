@@ -4389,6 +4389,14 @@ fn prepare_ga10x_dma_unmap(
 fn unmap_dma_ga10x_no_flush(g: &mut Ga10xGpu, unmap: &Ga10xDmaUnmap) -> Result<(), i32> {
     const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
     let total_pages = (unmap.end - unmap.va).div_ceil(0x1000);
+    // Every chunk is checked before the first one is cleared.
+    let mut done = 0u64;
+    while done < total_pages {
+        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+        g.mem
+            .unmap_split_check(unmap.root, unmap.va + (done << 12), chunk)?;
+        done += chunk;
+    }
     let mut done = 0u64;
     while done < total_pages {
         let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);

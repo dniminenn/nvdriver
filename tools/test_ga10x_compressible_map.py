@@ -25,6 +25,7 @@ METHODS = [
     r'^    fn find_pd1\(',
     r'^    fn pd0_slot\(',
     r'^    pub fn map4k_range_vram_flags_tracked\(',
+    r'^    pub\(crate\) fn unmap_split_check\(',
     r'^    pub fn unmap4k_range_opt\(',
 ]
 
@@ -218,6 +219,16 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
     assert_eq!(m.unmap4k_range_opt(root, VA + 0x40_0000, 512, false), Ok(()));
     assert_eq!(m.rd64(pd0 + 32), 0);
 
+    // a refused end leaves the whole leaves before it mapped
+    m.map4k_range_vram_flags_tracked(root, VA + 0x60_0000, pa, 1024, 0x09, false, false).unwrap();
+    let (first, second) = (m.rd64(pd0 + 48), m.rd64(pd0 + 64));
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x60_0000, 512 + 8, false), Err(EINVAL));
+    assert_eq!((m.rd64(pd0 + 48), m.rd64(pd0 + 64)), (first, second));
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x60_0000 + 0x8000, 1024 - 8, false), Err(EINVAL));
+    assert_eq!((m.rd64(pd0 + 48), m.rd64(pd0 + 64)), (first, second));
+    assert_eq!(m.unmap4k_range_opt(root, VA + 0x60_0000, 1024, false), Ok(()));
+    assert_eq!((m.rd64(pd0 + 48), m.rd64(pd0 + 64)), (0, 0));
+
     // 64 KiB entries unmap one by one
     m.map4k_range_vram_flags_tracked(root, VA, pa, 32, 0x08, false, false).unwrap();
     let big = ((m.rd64(pd0) >> 8) & ((1 << 46) - 1)) << 12;
@@ -227,6 +238,11 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
     // half of a 64 KiB entry cannot be unmapped
     assert_eq!(m.unmap4k_range_opt(root, VA + 0x1_0000, 8, false), Err(EINVAL));
     assert_ne!(m.rd64(big + 8), 0);
+    // nor can a range that ends in the middle of one: the entry before it stays
+    m.map4k_range_vram_flags_tracked(root, VA, pa, 16, 0x08, false, false).unwrap();
+    let entry = m.rd64(big);
+    assert_eq!(m.unmap4k_range_opt(root, VA, 16 + 8, false), Err(EINVAL));
+    assert_eq!(m.rd64(big), entry);
 }
 
 #[test]

@@ -1689,6 +1689,32 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// Refuses, before any write, a range whose unaligned end lies in a compressible entry:
+    /// `unmap4k_range_opt` would clear what precedes that end and then fail the 4 KiB split.
+    #[inline(never)]
+    pub(crate) fn unmap_split_check(&self, root: u64, va: u64, pages_n: u64) -> Result<(), i32> {
+        if pages_n == 0 {
+            return Ok(());
+        }
+        let last = va + ((pages_n - 1) << 12);
+        for (edge, page) in [(va, va), (last + 0x1000, last)] {
+            if edge & 0xffff == 0 {
+                continue;
+            }
+            let Some(pd0) = self.find_pd0(root, page) else {
+                continue;
+            };
+            let low = self.rd64(pd0 + ((page >> 21) & 0xff) * 16);
+            if (low & 1) != 0 {
+                Self::refuse_4k_split(low)?;
+            } else if (low >> 1) & 3 != 0 {
+                let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+                Self::refuse_4k_split(self.rd64(big_pt + ((page >> 16) & 0x1f) * 8))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
     /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
@@ -1702,6 +1728,7 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        self.unmap_split_check(root, va, pages_n)?;
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
