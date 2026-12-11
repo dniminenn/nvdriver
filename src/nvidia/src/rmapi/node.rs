@@ -3676,14 +3676,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     0
                 };
+                // `RmCreateOsDescriptor` (`escape.c`): the descriptor is a user address whatever type the caller
+                // names; its pages are pinned and the page array (type 1) is what the class gets.
+                let (attr2, address, limit) = (word(top, 0x38), quad(top, 0x40), quad(top, 0x48));
+                if address & 0xfff != 0 {
+                    return status::NOT_SUPPORTED;
+                }
+                if limit == u64::MAX {
+                    return status::INVALID_LIMIT;
+                }
+                let pages = 1 + limit / 0x1000;
+                let writable = attr2 & 0x40_0000 == 0;
+                let lock = match os.lock_user_pages(address, pages, writable) {
+                    Ok(lock) => lock,
+                    Err(status::INVALID_ADDRESS) => {
+                        // an I/O mapping of the process, which this driver does not turn into an object
+                        let result = os.lookup_user_io(address, pages);
+                        return if result == status::OK {
+                            status::NOT_SUPPORTED
+                        } else {
+                            result
+                        };
+                    }
+                    Err(status) => return status,
+                };
                 let mut block = [0u8; memory::OS_DESCRIPTOR_PARAMS];
                 set_word(&mut block, 0, word(top, 0x2c)); // type
                 set_word(&mut block, 4, flags);
                 set_word(&mut block, 8, word(top, 0x34)); // attr
-                set_word(&mut block, 12, word(top, 0x38)); // attr2
-                set_quad(&mut block, 16, quad(top, 0x40)); // descriptor
-                set_quad(&mut block, 24, quad(top, 0x48)); // limit
-                set_word(&mut block, 32, word(top, 0x50)); // descriptorType
+                set_word(&mut block, 12, attr2);
+                set_quad(&mut block, 16, lock);
+                set_quad(&mut block, 24, limit);
+                set_word(&mut block, 32, 1);
+                let pinned = Caller {
+                    pinned: true,
+                    ..*caller
+                };
                 let mut req = Alloc {
                     root: h_root,
                     parent: h_parent,
@@ -3691,16 +3719,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     class: memory::CLASS_OS_DESCRIPTOR,
                     flags: 0,
                 };
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os,
-                    engine,
-                    nested: &mut [],
+                let st = {
+                    let mut bound = Bound {
+                        classes: &mut self.classes,
+                        gpus: &mut self.gpus,
+                        os: &mut *os,
+                        engine,
+                        nested: &mut [],
+                    };
+                    self.server
+                        .alloc(&pinned, &mut req, true, &mut block, &mut bound)
                 };
-                let st = self
-                    .server
-                    .alloc(caller, &mut req, true, &mut block, &mut bound);
+                if st != status::OK {
+                    os.unlock_user_pages(lock, pages, writable);
+                }
                 set_word(top, 0x28, req.new);
                 st
             }
@@ -8126,6 +8158,170 @@ mod version_negotiation_tests {
             node.register_external_user_pages(gsp_client, gsp_dev, gsp_tmp, 0, 0xBEEF, 0x1000),
             status::OK
         );
+    }
+
+    #[test]
+    fn vid_heap_os_descriptor_pins_the_user_range() {
+        use crate::rmapi::memory::{Backing, MappingContext, NoOs, OsToken};
+
+        #[derive(Default)]
+        struct PinOs {
+            locked: Option<(u64, u64, bool)>,
+            unlocked: u32,
+        }
+        impl OsMemory for PinOs {
+            fn alloc_pages(
+                &mut self,
+                gpu: u32,
+                count: u64,
+                page: u64,
+                contiguous: bool,
+                cache: u32,
+                node: i32,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+            }
+            fn free_pages(
+                &mut self,
+                gpu: u32,
+                pages: OsToken,
+                count: u64,
+                contiguous: bool,
+                cache: u32,
+            ) {
+                NoOs.free_pages(gpu, pages, count, contiguous, cache)
+            }
+            fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
+                NoOs.kernel_map(gpu, pages, size)
+            }
+            fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
+                NoOs.kernel_unmap(gpu, pages)
+            }
+            fn user_map(
+                &mut self,
+                pages: OsToken,
+                index: u64,
+                offset: u32,
+                size: u64,
+                protection: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(pages, index, offset, size, protection)
+            }
+            fn user_unmap(&mut self, pages: OsToken, address: u64) {
+                NoOs.user_unmap(pages, address)
+            }
+            fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
+                NoOs.match_offset(pages, address)
+            }
+            fn add_context(&mut self, context: &MappingContext) -> NvStatus {
+                NoOs.add_context(context)
+            }
+            fn lock_user_pages(
+                &mut self,
+                address: u64,
+                count: u64,
+                writable: bool,
+            ) -> Result<OsToken, NvStatus> {
+                self.locked = Some((address, count, writable));
+                Ok(0xffff_8880_0000_1000)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {
+                self.unlocked += 1;
+            }
+            fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
+                NoOs.lookup_user_io(address, count)
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                lock: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Ok(lock)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
+                NoOs.reserve_page_tables(gpu, base, size)
+            }
+            fn flush_gpu_cache(&mut self, gpu: u32) {
+                NoOs.flush_gpu_cache(gpu)
+            }
+            fn map_video(
+                &mut self,
+                gpu: u32,
+                offset: u64,
+                length: u64,
+                descriptor: i32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.map_video(gpu, offset, length, descriptor)
+            }
+            fn unmap_video(&mut self, gpu: u32, address: u64) {
+                NoOs.unmap_video(gpu, address)
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let (owner, client) = (0x1001, 0xc1d0_0001u32);
+        alloc_root(&mut node, owner, client);
+        let device = alloc_device(&mut node, owner, client);
+        let call = Call {
+            caller: Caller {
+                owner,
+                pid: 1,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: escape::RM_VID_HEAP_CONTROL,
+            control_node: true,
+        };
+        // NVOS32 AllocOsDesc as a client sends it: a user address named as descriptor type 0.
+        let request = |attr: u32, address: u64| {
+            let mut top = [0u8; 0xb8];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, device);
+            set_word(&mut top, 8, 27);
+            set_word(&mut top, 0x34, attr);
+            set_quad(&mut top, 0x40, address);
+            set_quad(&mut top, 0x48, 0x3f_ffff);
+            top
+        };
+        let mut run = |os: &mut PinOs, top: &mut [u8]| {
+            let mut writes = UserWrites::default();
+            node.execute_full(os, &mut NoEngine, &call, top, &mut [], &mut [], &mut writes);
+            NvStatus(word(top, 0x14))
+        };
+
+        let mut os = PinOs::default();
+        let mut top = request(5 << 29 | 1 << 27, 0x7f00_0040_0000);
+        assert_eq!(run(&mut os, &mut top), status::OK);
+        assert_eq!(os.locked, Some((0x7f00_0040_0000, 0x400, true)));
+        assert_eq!(os.unlocked, 0);
+        let handle = word(&top, 0x28);
+        assert_ne!(handle, 0);
+
+        // an address inside a page is refused before any pinning
+        let mut os = PinOs::default();
+        let mut top = request(5 << 29 | 1 << 27, 0x7f00_0040_0010);
+        assert_eq!(run(&mut os, &mut top), status::NOT_SUPPORTED);
+        assert_eq!(os.locked, None);
+
+        // an allocation the class refuses gives the pinned pages back
+        let mut os = PinOs::default();
+        let mut top = request(1 << 27, 0x7f00_0080_0000);
+        assert_eq!(run(&mut os, &mut top), status::INVALID_FLAGS);
+        assert_eq!(os.unlocked, 1);
+
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(client, handle)
+                .map(|object| object.backing),
+            Some(Backing::UserPages { writable: true, .. })
+        ));
     }
 
     #[test]
