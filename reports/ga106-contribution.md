@@ -11,10 +11,11 @@ The GA102/RTX 3080 follow-up is documented separately in
 ## Changes
 
 - Rebind the GA10x BAR1 instance block and use the Ampere BAR1 PDB invalidate.
-- Respect explicitly GPU-cacheable system allocations in the Rust UVM path,
-  retaining their backing until checked TLB invalidation and L2 retirement.
-  Uncertain teardown keeps potentially referenced pages and tables until reboot.
-  The stock-UVM bridge remains conservative for system-memory caching.
+- Retire the GPU L2 lines of GPU-cacheable system memory on the RM path before
+  its pages or VA are freed. Uncertain teardown keeps potentially referenced pages
+  until reboot. The stock-UVM bridge remains conservative for system-memory caching.
+  The Rust UVM path is unchanged: its retirement is left to a follow-up on the
+  current upstream page-tree lifecycle.
 - Clear GA102/GA106 allocations with a private synchronous SM86 channel. Published
   but unconfirmed work poisons admission; it never falls back to another engine.
   Internal contexts use this path only once the clear channel is ready.
@@ -172,16 +173,9 @@ allocation/free was 1.016 ms. Module SHA-256:
 `71640d55b310bc79bc444a934af3553d6a9d46e329e002fee87e6ce48d7ce2ac`.
 GA102 was not rerun for these review and integration changes.
 
-## Multi-GPU failure cleanup and quarantine policy
+## Quarantine policy
 
-External-map transactions now route backend failures through rollback and attempt
-cleanup on every GPU changed by the request. A failed retirement keeps its own
-mapping reservation; it does not skip cleanup on other GPUs. The first backend
-error is preserved. Mock-backend tests cover overlap-retirement and map failures,
-status failures, a rollback failure on the first GPU, cleanup of the second GPU,
-and a later successful cleanup retry. No live multi-GPU fault was induced.
-
-Allocation-wide quarantine remains intentional. All holders of that backing lose
+Allocation-wide quarantine is intentional. All holders of that backing lose
 new token-based mappings and CPU operations until reboot. Existing DMA mappings
 stay retained, not revoked; their contents are not guaranteed while writes remain
 unconfirmed. Unrelated allocations are not quarantined by this operation.
@@ -190,11 +184,10 @@ prove retirement on a different failed GPU. Preserving the token alone could
 therefore allow a healthy-GPU free to release pages still writable by that GPU.
 Safe narrower recovery needs allocation-level retention on every final-release
 path and per-(allocation, GPU) DMA retention/coherence rules; it is future work.
-This is deliberately stricter than 580.178.04's `uvm_ext_gpu_map_destroy`, which
-checks L2 invalidation with a debug-only `UVM_ASSERT`, not a release-build recovery
-protocol (`uvm_map_external.c:1280–1293`, `uvm_common.h:163–170`).
 
-Validation of the rollback follow-up passed `tools/validate_all.sh`: 2,201 tests,
+The head validated below still carried Rust UVM retirement and external-map
+rollback, which this series no longer includes.
+Validation of that head passed `tools/validate_all.sh`: 2,201 tests,
 fmt/clippy, module/codegen, QEMU, IOMMU and live controls, with the same three
 optional skips listed above. Fresh GA106 CUDA smoke, five full 256 MiB zero/poison
 checks and 20 dirty cycles passed. Allocation/free median was 1.011 ms; clean
