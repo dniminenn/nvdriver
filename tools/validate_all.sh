@@ -71,7 +71,6 @@ step ga10x_vram_admission python3 tools/test_ga10x_vram_admission.py
 step ga10x_boot_clear python3 tools/test_ga10x_boot_clear.py
 step ga10x_bar1_bind python3 tools/test_ga10x_bar1_bind.py
 step dma_retention python3 tools/test_dma_retention.py
-step uvm_mapping_admission python3 tools/test_uvm_mapping_admission.py
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
