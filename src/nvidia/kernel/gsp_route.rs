@@ -34,6 +34,7 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
+    fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
@@ -1310,6 +1311,7 @@ fn validate(
     params_len: usize,
     kernel_caller: bool,
     allow_nice_boost: bool,
+    r620_caller: bool,
 ) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
@@ -1326,7 +1328,9 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    // an R620 userspace is held to its own release's privilege flag where 620 dropped the requirement
+    let r620_open = r620_caller && nv_rs_core::rmapi::server::r620_unprivileged_control(cmd);
+    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin && !r620_open {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -1617,7 +1621,9 @@ pub(crate) fn pre(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost) {
+    let r620_caller =
+        node.userspace_from_r620_for_caller(owner, owner, unsafe { nv_rs_os_tgid() }, None);
+    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost, r620_caller) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -8917,7 +8923,7 @@ fn rusd_control(
     if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
         return None;
     }
-    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false) {
+    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, false) {
         return Some(st);
     }
     let st = if cmd == rusd::CMD_REQUEST_DATA_POLL {

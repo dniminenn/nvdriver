@@ -918,3 +918,20 @@ fn global_control_index_preserves_first_match_and_misses() {
         );
     }
 }
+
+#[test]
+fn the_620_unprivileged_control_needs_an_administrator_in_580_only() {
+    let cmd = 0x2080_2a0c;
+    assert!(r620_unprivileged_control(cmd));
+    assert!(!r620_unprivileged_control(0x2080_2a0a));
+    let m580 = super::control_lookup::first_by_id(cmd).unwrap();
+    assert_eq!(m580.flags & 0xc, 0x4);
+    let m620 = crate::profile::v620_85_02::PROFILE
+        .tables
+        .methods
+        .iter()
+        .find(|m| m.id == cmd)
+        .unwrap();
+    assert_eq!(m620.flags & 0xc, 0x8);
+    assert_eq!(m580.param_size, m620.param_size);
+}

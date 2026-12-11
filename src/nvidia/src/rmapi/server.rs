@@ -317,6 +317,12 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// Controls that need an administrator in 580.178.04 and not in 620.85.02 (`g_subdevice_nvoc.c`: flags 0x145 -> 0x149
+/// for `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`). The 620 Vulkan library sends it when it creates a device.
+pub fn r620_unprivileged_control(cmd: u32) -> bool {
+    matches!(abi::current(), abi::Abi::R580) && cmd == 0x2080_2a0c
+}
+
 /// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
