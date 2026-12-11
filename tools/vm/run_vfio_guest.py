@@ -19,6 +19,7 @@ import json
 import lzma
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -406,44 +407,127 @@ def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     return link.resolve().name
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
-    if not iommu_dir.exists():
-        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+def _read_sysfs_hex(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip().lower()
+    except OSError as exc:
+        raise RuntimeError(f"cannot read PCI sysfs attribute {path}: {exc}") from exc
 
-    # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
-    # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
-    # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
-    bindable = bindable_members(bdf, members)
 
-    # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
-    if not force_unbind:
+def validate_nvidia_gpu_device(
+    bdf: str,
+    bindable: Sequence[str] | None = None,
+    *,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    """Refuse to touch any PCI device that is not an NVIDIA display/compute GPU.
+
+    Verifies `bdf` has `vendor == 0x10de` and PCI `class` in `0x03xxxx` (VGA/3D/Display),
+    and when `bindable` is provided verifies every same-slot device to be bound also
+    belongs to NVIDIA (`vendor == 0x10de`, e.g. GPU HDA audio / USB-C). Fails closed
+    before any driver unbind so a wrong BDF (such as an NVMe boot drive or NIC) can never
+    be detached from the host.
+    """
+    dev_dir = sys_root / "bus/pci/devices" / bdf
+    if not dev_dir.exists():
+        raise RuntimeError(f"refusing to bind {bdf} to vfio-pci: PCI device does not exist")
+    vendor = _read_sysfs_hex(dev_dir / "vendor")
+    pci_class = _read_sysfs_hex(dev_dir / "class")
+    if vendor != "0x10de" or not pci_class.startswith("0x03"):
+        raise RuntimeError(
+            f"refusing to bind {bdf} to vfio-pci: not an NVIDIA display/compute GPU "
+            f"(vendor={vendor}, class={pci_class}; expected vendor=0x10de, class=0x03xxxx)"
+        )
+    if bindable is not None:
         for dev in bindable:
-            if bound_driver(dev) == "nvidia":
-                check_no_active_gpu_clients(dev)
+            m_dir = sys_root / "bus/pci/devices" / dev
+            m_vendor = _read_sysfs_hex(m_dir / "vendor")
+            if m_vendor != "0x10de":
+                m_class = _read_sysfs_hex(m_dir / "class") if (m_dir / "class").exists() else "?"
+                raise RuntimeError(
+                    f"refusing to bind {dev} (IOMMU group sibling of {bdf}) to vfio-pci: "
+                    f"non-NVIDIA device (vendor={m_vendor}, class={m_class})"
+                )
 
-    # Bind every same-slot member to vfio-pci so VFIO group ownership succeeds.
-    for dev in bindable:
-        drv = bound_driver(dev)
-        if drv == "vfio-pci":
-            continue
-        if drv is not None:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
-        if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
-            # The driver directory this bind writes to does not exist until the module is
-            # loaded, and a host that has never used passthrough will not have it loaded.
-            sh("sudo -n modprobe vfio-pci")
-        sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
-        try:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
-        except subprocess.CalledProcessError:
-            # Writing driver_override can make the driver core bind the device on its own, in
-            # which case the explicit bind returns EBUSY even though the device is where we
-            # want it. Only re-raise if it really did not end up on vfio-pci.
-            if bound_driver(dev) != "vfio-pci":
-                raise
+def validate_vfio_targets(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> list[list[str]]:
+    """Validate every requested GPU and its IOMMU group before mutating any driver binding.
+
+    Returns the list of bindable same-slot device lists (one per BDF) only after all
+    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
+    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
+    driver.
+    """
+    plans: list[list[str]] = []
+    for bdf in bdfs:
+        # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
+        validate_nvidia_gpu_device(bdf, sys_root=sys_root)
+
+        iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+        if not iommu_dir.exists():
+            raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+        members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
+
+        # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
+        # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
+        # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
+        bindable = bindable_members(bdf, members)
+        validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+
+        # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
+        if not force_unbind:
+            for dev in bindable:
+                if bound_driver(dev, sys_root=sys_root) == "nvidia":
+                    check_no_active_gpu_clients(dev, sys_root=sys_root)
+
+        plans.append(bindable)
+    return plans
+
+
+def ensure_all_vfio_bound(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+
+    # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
+    for bindable in plans:
+        for dev in bindable:
+            drv = bound_driver(dev, sys_root=sys_root)
+            if drv == "vfio-pci":
+                continue
+            if drv is not None:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+
+            if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
+                # The driver directory this bind writes to does not exist until the module is
+                # loaded, and a host that has never used passthrough will not have it loaded.
+                sh("sudo -n modprobe vfio-pci")
+            sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
+            try:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+            except subprocess.CalledProcessError:
+                # Writing driver_override can make the driver core bind the device on its own, in
+                # which case the explicit bind returns EBUSY even though the device is where we
+                # want it. Only re-raise if it really did not end up on vfio-pci.
+                if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                    raise
+
+
+def ensure_vfio_bound(
+    bdf: str,
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    ensure_all_vfio_bound([bdf], force_unbind=force_unbind, sys_root=sys_root)
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
@@ -779,6 +863,13 @@ DEFAULT_PHYS_BITS_LIMIT = 39
 DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
+def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
+    for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
+        start, end = (int(v, 16) for v in line.split()[:2])
+        if end > start:
+            yield end - start + 1
+
+
 def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
     """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
     sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
@@ -787,14 +878,27 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     total = 0
     for bdf in bdfs:
         try:
-            for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
-                start, end = (int(v, 16) for v in line.split()[:2])
-                if end > start:
-                    total += end - start + 1
+            for size in _bar_sizes(bdf, sysfs):
+                total += size
         except (OSError, ValueError):
             continue
     need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
     return max(floor, need)
+
+
+def use_pcie_switch(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> bool:
+    """SeaBIOS misplaces a 128 GiB BAR behind the x3130 switch, so guests with a GPU BAR
+    larger than 64 GiB get one root port per GPU. A 64 GiB BAR1 (A100 40 GB) keeps the switch."""
+    if len(bdfs) < 2:
+        return False
+    for bdf in bdfs:
+        try:
+            largest = max(_bar_sizes(bdf, sysfs), default=0)
+        except (OSError, ValueError):
+            continue
+        if largest > (64 << 30):
+            return False
+    return True
 
 
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
@@ -813,6 +917,37 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
     return max(DEFAULT_PHYS_BITS_LIMIT, bits)
+
+
+def host_iommu_aperture_bits(bdfs: Iterable[str] = (), *, sys_class: str = "/sys/class/iommu",
+                             sysfs: str = "/sys/bus/pci/devices") -> Optional[int]:
+    """Return the minimum Intel VT-d aperture width of the units that own `bdfs`. AMD hosts
+    return None and are not checked."""
+    links = [Path(sysfs, bdf, "iommu") for bdf in bdfs]
+    # Without an iommu link for every device the owners are unknown, so every unit counts.
+    owners = {link.resolve().name for link in links} if links and all(link.exists() for link in links) else None
+    widths = []
+    for cap_path in Path(sys_class).glob("dmar*/intel-iommu/cap"):
+        if owners is not None and cap_path.parent.parent.name not in owners:
+            continue
+        try:
+            cap = int(cap_path.read_text(encoding="ascii").strip(), 16)
+        except (OSError, ValueError):
+            continue
+        widths.append(((cap >> 16) & 0x3f) + 1)
+    return min(widths, default=None)
+
+
+def check_host_aperture(guest_bits: int, bdfs: Iterable[str] = (), *, sys_class: str = "/sys/class/iommu",
+                        sysfs: str = "/sys/bus/pci/devices") -> None:
+    aperture = host_iommu_aperture_bits(bdfs, sys_class=sys_class, sysfs=sysfs)
+    if aperture is not None and guest_bits > aperture:
+        raise RuntimeError(
+            f"The {guest_bits}-bit guest RAM plus 64-bit PCI window does not fit the "
+            f"{aperture}-bit host IOMMU aperture, so every BAR map would fail with "
+            "VFIO_MAP_DMA EINVAL. Use fewer GPUs, lower NV_RS_VM_RAM_MB, or set "
+            "NV_RS_VM_CPU to override."
+        )
 
 
 def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
@@ -844,6 +979,7 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    pcie_switch: bool = True,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -860,8 +996,8 @@ def build_qemu_cmd(
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
-    if len(bdfs) >= 2:
-        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
+    if len(bdfs) >= 2 and pcie_switch:
+        # Place the VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
         qemu_cmd += [
             "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
@@ -889,6 +1025,113 @@ def build_qemu_cmd(
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
     ]
     return qemu_cmd
+
+
+def run_qemu_streaming(
+    cmd: Sequence[str],
+    log_out: Path,
+    timeout: float,
+) -> Tuple[str, Optional[int], bool]:
+    """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
+    survives a mid-VM host panic or power loss."""
+    log_out.parent.mkdir(parents=True, exist_ok=True)
+    chunks: List[bytes] = []
+    timed_out = False
+    deadline = time.monotonic() + timeout
+    with log_out.open("wb", buffering=0) as log_f:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+
+        def _write_all(buf: bytes) -> None:
+            view = memoryview(buf)
+            while view:
+                written = log_f.write(view)
+                if not written:
+                    raise OSError("short write (0 bytes) persisting QEMU serial log")
+                view = view[written:]
+            os.fsync(log_f.fileno())
+
+        def _drain_available(
+            wait_s: float = 0.0,
+            stop_at: Optional[float] = None,
+        ) -> bool:
+            """Read and fsync any available bytes from `fd`; return False on EOF."""
+            while True:
+                if stop_at is not None:
+                    rem = stop_at - time.monotonic()
+                    if rem <= 0.0:
+                        return True
+                    wait_s = min(wait_s, rem)
+                r, _, _ = select.select([fd], [], [], wait_s)
+                if not r:
+                    return True
+                data = os.read(fd, 4096)
+                if not data:
+                    return False
+                chunks.append(data)
+                _write_all(data)
+                wait_s = 0.0
+
+        def _stop_and_drain(drain_output: bool) -> None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                term_deadline = time.monotonic() + 5.0
+                while proc.poll() is None and time.monotonic() < term_deadline:
+                    if drain_output:
+                        if not _drain_available(
+                            min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            stop_at=term_deadline,
+                        ):
+                            break
+                    else:
+                        try:
+                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
+                        except subprocess.TimeoutExpired:
+                            pass
+                        break
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if drain_output:
+                _drain_available(0.0)
+
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    _stop_and_drain(drain_output=True)
+                    break
+                ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
+                if ready:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    _write_all(data)
+                elif proc.poll() is not None:
+                    _drain_available(0.0)
+                    break
+        finally:
+            if proc.poll() is None:
+                _stop_and_drain(drain_output=False)
+            proc.stdout.close()
+        rc = None if timed_out else proc.wait(timeout=5)
+    return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
 def _check(cond: bool, msg: str) -> None:
@@ -1095,7 +1338,51 @@ def run_self_check() -> int:
         except RuntimeError as exc:
             _check("Incomplete /dev/nvidia* holder scan" in str(exc), "worker fail closed error message")
 
-    print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
+        # 6. Live streaming serial logger persists output immediately and handles timeouts.
+        stream_log = Path(td) / "stream.log"
+        out, rc, timed_out = run_qemu_streaming(
+            [sys.executable, "-c", "import sys; print('line1'); sys.stdout.flush(); print('line2')"],
+            stream_log,
+            timeout=5.0,
+        )
+        _check(not timed_out and rc == 0 and "line1" in out and "line2" in out, "streaming normal exit")
+        _check(stream_log.read_text() == out, "streaming log matches captured output")
+
+        timeout_log = Path(td) / "timeout.log"
+        out_t, rc_t, timed_out_t = run_qemu_streaming(
+            [sys.executable, "-c", "import sys, time; print('before_hang'); sys.stdout.flush(); time.sleep(5)"],
+            timeout_log,
+            timeout=0.4,
+        )
+        _check(timed_out_t and rc_t is None and "before_hang" in out_t, "streaming timeout capture")
+        _check("before_hang" in timeout_log.read_text(), "streaming timeout persisted to disk")
+
+    # 7. NVIDIA GPU device guard: accepts NVIDIA VGA/3D + NVIDIA HDA sibling; rejects NVMe/NIC/non-display/foreign sibling.
+    with tempfile.TemporaryDirectory() as td:
+        sysfs = Path(td)
+        for bdf, vendor, cls in (
+            ("0000:26:00.0", "0x10de\n", "0x030000\n"),
+            ("0000:26:00.1", "0x10de\n", "0x040300\n"),
+            ("0000:01:00.0", "0x144d\n", "0x010802\n"),
+            ("0000:26:00.2", "0x8086\n", "0x020000\n"),
+        ):
+            d = sysfs / "bus/pci/devices" / bdf
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(vendor)
+            (d / "class").write_text(cls)
+        validate_nvidia_gpu_device("0000:26:00.0", ["0000:26:00.0", "0000:26:00.1"], sys_root=sysfs)
+        for bad_bdf, bad_members in (
+            ("0000:01:00.0", None),
+            ("0000:26:00.1", None),
+            ("0000:26:00.0", ["0000:26:00.0", "0000:26:00.2"]),
+        ):
+            try:
+                validate_nvidia_gpu_device(bad_bdf, bad_members, sys_root=sysfs)
+                raise AssertionError(f"expected rejection for {bad_bdf} / {bad_members}")
+            except RuntimeError:
+                pass
+
+    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
 
 
@@ -1173,12 +1460,13 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
-
     hole64_gb = hole64_gb_for(bdfs)
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+    if os.environ.get("NV_RS_VM_CPU") is None:
+        check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+
     qemu_cmd = build_qemu_cmd(
         bdfs,
         ram_mb=ram_mb,
@@ -1189,21 +1477,12 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        pcie_switch=use_pcie_switch(bdfs),
     )
 
     t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-
-    log_out.write_text(out)
     run_rc = None
     suite_json = None
     for line in out.splitlines():

@@ -972,20 +972,19 @@ pub(crate) fn tsg_alloc(
         .iter()
         .position(|t| t.handle == 0)
         .ok_or(ENOSPC)?;
-    let mut size = [0u8; 4];
-    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-    let st = g.rm_control(ic, is, 0x2080_2a08, &mut size)?;
-    let size = u32::from_le_bytes(size);
-    crate::gsp_route::trace(
-        b"tsg: method buffer size query (object, status, size)\0",
-        object,
-        st,
-        size,
-        0,
-    );
-    if st != 0 || size == 0 || size > 0x4_0000 {
-        return Ok(if st != 0 { st } else { ST_INVALID_STATE });
-    }
+    let size = match g.ce_mthd_buf_size_status()? {
+        Ok(sz) => sz,
+        Err(st) => {
+            crate::gsp_route::trace(
+                b"tsg: method buffer size query (object, status, size)\0",
+                object,
+                st,
+                0,
+                0,
+            );
+            return Ok(st);
+        }
+    };
     // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS: hObjectError (+0) and hObjectEccError (+4)
     // name kernel-side memory handles that are not mirrored into GSP-RM; clear them before
     // forwarding to GSP-RM so GSP-RM does not reject the TSG with OBJECT_NOT_FOUND (0x57).
@@ -1198,13 +1197,10 @@ pub(crate) fn channel_alloc(
             // mirrors `kchannelConstruct_IMPL` + `_kchannelSendChannelAllocRpc`, which wraps
             // the channel in an implicit physical TSG (`hPhysChannelGroup`) with its own
             // fault method buffer in system memory.
-            let mut sz_bytes = [0u8; 4];
-            let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-            let st = g.rm_control(ic, is, 0x2080_2a08, &mut sz_bytes)?;
-            let sz = u32::from_le_bytes(sz_bytes);
-            if st != 0 || sz == 0 || sz > 0x4_0000 {
-                return Ok(if st != 0 { st } else { ST_INVALID_STATE });
-            }
+            let sz = match g.ce_mthd_buf_size_status()? {
+                Ok(sz) => sz,
+                Err(st) => return Ok(st),
+            };
             let m = g.sys.alloc(u64::from(sz))?;
             let eng = fw::rd32(p, l.engine_type).unwrap_or(0);
             let implicit_tsg = 0x5a00_0000u32 | (chid & 0xfff);
@@ -1390,10 +1386,11 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
     let chid = g.objs.free_chid(1).filter(|&c| c < CHID_MIN);
-    let mut size = [0u8; 4];
-    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-    let st = g.rm_control(ic, is, 0x2080_2a08, &mut size);
-    let size = u64::from(u32::from_le_bytes(size));
+    let (st, size) = match g.ce_mthd_buf_size_status() {
+        Ok(Ok(sz)) => (Ok(0), u64::from(sz)),
+        Ok(Err(rm_st)) => (Ok(rm_st), 0),
+        Err(e) => (Err(e), 0),
+    };
     let mthd = if size != 0 {
         g.sys.alloc(size).ok()
     } else {
@@ -2265,6 +2262,12 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
     Some(g.objs.chan[c].chid)
 }
 
+#[inline(never)]
+pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+    let c = g.objs.chan(client, object)?;
+    Some(g.objs.chan[c].engine)
+}
+
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     let r = g.mem.regs;
     loop {
@@ -2276,18 +2279,10 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     }
 }
 
-pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
-    fw::nv2080_to_rm_engine_type(nv2080)
-}
 
 pub(crate) fn channel_submit_token(g: &Ga10xGpu, engine_nv2080: u32, chid: u32) -> Option<u32> {
-    let engine = nv2080_to_rm_engine_type(engine_nv2080)?;
-    if engine >= g.runlist.len() || !g.runlist_valid[engine] {
-        return None;
-    }
-    let gb20x =
-        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
-    Some(u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (chid & 0xfff))
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    g.engine_topology().work_submit_token(policy, engine_nv2080, chid)
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
@@ -2436,13 +2431,7 @@ pub(crate) fn channel_info(
     let c = g.objs.chan(client, handle)?;
     let t = g.objs.chan_tsg(c)?;
     let tsg = g.objs.tsg[t];
-    let engine =
-        nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);
-    let runlist = if engine < g.runlist.len() {
-        u32::from(g.runlist[engine])
-    } else {
-        0
-    };
+    let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
@@ -2506,50 +2495,12 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {
-        let n = (fw::rd32(p, 0).unwrap_or(0) as usize).min((p.len() - 4) / 4);
-        let mut k = 0usize;
-        for i in 0..n {
-            let t = fw::rd32(p, 4 + 4 * i).unwrap_or(0);
-            if g.mem.engine_exposed(t) {
-                let _ = fw::wr32(p, 4 + 4 * k, t);
-                k += 1;
-            }
-        }
-        for i in k..n {
-            let _ = fw::wr32(p, 4 + 4 * i, 0);
-        }
-        let _ = fw::wr32(p, 0, k as u32);
+        nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
-        let (mut present, mut rd, mut wr) = (0u64, None, None);
-        for i in 0..64usize {
-            if i >= 10 || !g.mem.engine_exposed(9 + i as u32) {
-                p[2 * i] = 0;
-                p[2 * i + 1] = 0;
-                continue;
-            }
-            if p[2 * i] == 0 && p[2 * i + 1] == 0 {
-                continue;
-            }
-            present |= 1 << i;
-            if p[2 * i] & 0x01 == 0 {
-                if rd.is_none() {
-                    rd = Some(i);
-                } else if wr.is_none() {
-                    wr = Some(i);
-                }
-            }
-        }
-        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
-        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
-        if !g.gmc() {
-            if let Some(i) = rd {
-                p[2 * i] |= 0x04; // SYSMEM_READ
-            }
-            if let Some(i) = wr {
-                p[2 * i] |= 0x08; // SYSMEM_WRITE
-            }
-        }
-        let _ = fw::wr64(p, 0x80, present);
+        let engines = g.mem.exposed_engines();
+        // Preserve the 580 assignment policy; GMC does not synthesize
+        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
     }
 }
 
@@ -2564,16 +2515,16 @@ pub(crate) fn set_page_directory(
     vas: u32,
     root: u64,
     sysmem: bool,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 0x20];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr64(&mut p, 0, root).map_err(e)?;
     fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
-    g.rm_control(client, device, 0x0080_1813, &mut p)
+    g.rm_page_directory_control(client, device, 0x0080_1813, &mut p)
 }
 
 /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (0x00801814: hVASpace, subDeviceId).
@@ -2583,11 +2534,11 @@ pub(crate) fn unset_page_directory(
     client: u32,
     device: u32,
     vas: u32,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 8];
-    fw::wr32(&mut p, 0, vas).map_err(|_| EINVAL)?;
-    fw::wr32(&mut p, 4, 1).map_err(|_| EINVAL)?;
-    g.rm_control(client, device, 0x0080_1814, &mut p)
+    fw::wr32(&mut p, 0, vas).map_err(|_| (EINVAL, false))?;
+    fw::wr32(&mut p, 4, 1).map_err(|_| (EINVAL, false))?;
+    g.rm_page_directory_control(client, device, 0x0080_1814, &mut p)
 }
 
 /// `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` for the CPU clocks, as NVIDIA's kernel side
