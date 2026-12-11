@@ -3826,10 +3826,36 @@ mod tests {
 
     #[test]
     fn fwsec_offsets_past_the_copied_chain_are_refused() {
-        // The copy ends at the chain: a FWSEC span past it is an error, not zeros.
-        let rom = vec![0u8; 0x800];
-        assert_eq!(span(&rom, 0x7f0, 0x20), Err(Error::Truncated));
-        assert!(span(&rom, 0x7e0, 0x20).is_ok());
+        // The copy ends at the chain: a FWSEC image past it is an error, not zeros.
+        let extent = VbiosExtent {
+            base: 0,
+            size: 0x800,
+            expansion_rom_offset: 0,
+        };
+        let (_, copied) = extent.copy_range().unwrap();
+        let mut prom = vec![0u8; 0x1000];
+        let v = VbiosFwsec {
+            desc: 0x100,
+            ..VbiosFwsec::default()
+        };
+        // One signature after the 0x2c-byte descriptor, so the image starts at 0x2ac.
+        wr32(
+            &mut prom,
+            0x100,
+            (0x2c + FWSEC_SIG_BYTES) << 16 | 3 << 8 | 1,
+        )
+        .unwrap();
+        wr32(&mut prom, 0x100 + 20, 0x300).unwrap();
+        wr32(&mut prom, 0x100 + 36, 1 << 24).unwrap();
+        // IMEM + DMEM end exactly at the copied end, then four bytes past it.
+        wr32(&mut prom, 0x100 + 32, 0x254).unwrap();
+        assert!(parse_fwsec(&prom[..copied], &v).is_ok());
+        wr32(&mut prom, 0x100 + 32, 0x258).unwrap();
+        assert!(matches!(
+            parse_fwsec(&prom[..copied], &v),
+            Err(Error::Truncated)
+        ));
+        assert!(parse_fwsec(&prom, &v).is_ok());
     }
 
     #[test]
