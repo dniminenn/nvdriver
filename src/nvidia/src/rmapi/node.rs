@@ -2579,7 +2579,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_ARGUMENT
                 }
             }
-            Backing::UserPages { pages, .. } => {
+            Backing::UserPages {
+                pages, writable, ..
+            } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
@@ -2597,7 +2599,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only,
+                        // `os_desc_mem.c`: memory the CPU may only read is read-only to the GPU too
+                        read_only || !writable,
                         volatile,
                         plan.dma_sparse,
                     )

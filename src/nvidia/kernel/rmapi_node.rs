@@ -5404,6 +5404,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     MODESET_OWNER,
+                    MODESET_OWNER,
                     control_node,
                     escape,
                     top,
@@ -5629,6 +5630,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    file_owner,
                     owner,
                     control_node,
                     escape,

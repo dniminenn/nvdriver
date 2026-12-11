@@ -1355,6 +1355,7 @@ fn validate(
 pub(crate) fn pre(
     node: &mut Node,
     engine: &mut dyn Engine,
+    file_owner: u64,
     owner: u64,
     control_node: bool,
     escape: u32,
@@ -1621,8 +1622,9 @@ pub(crate) fn pre(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
+    // The 620 library sends this on a file that never negotiated: the process's negotiation counts.
     let r620_caller =
-        node.userspace_from_r620_for_caller(owner, owner, unsafe { nv_rs_os_tgid() }, None);
+        node.userspace_from_r620_for_caller(file_owner, owner, unsafe { nv_rs_os_tgid() }, None);
     if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost, r620_caller) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
@@ -9272,7 +9274,7 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
                         assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
-                        let result = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                        let result = pre(&mut node, &mut NoEngine, owner, owner, true, 0x2a, &mut top, &mut params, &mut []);
                         drop_client(gpu, client);
                         result
                     })
@@ -9614,6 +9616,7 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        owner,
                         true,
                         0x2a,
                         &mut fail_top,
@@ -9647,6 +9650,7 @@ mod tests {
                     pre(
                         &mut node,
                         &mut NoEngine,
+                        owner,
                         owner,
                         true,
                         0x2a,
@@ -9698,6 +9702,7 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        owner,
                         true,
                         0x2a,
                         &mut dis_top,
@@ -9746,6 +9751,7 @@ mod tests {
                     pre(
                         &mut node,
                         &mut NoEngine,
+                        owner,
                         owner,
                         true,
                         0x2a,
