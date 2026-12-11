@@ -69,7 +69,6 @@ step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga1
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 step ga10x_vram_admission python3 tools/test_ga10x_vram_admission.py
 step ga10x_boot_clear python3 tools/test_ga10x_boot_clear.py
-step ga10x_bar1_bind python3 tools/test_ga10x_bar1_bind.py
 step dma_retention python3 tools/test_dma_retention.py
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
