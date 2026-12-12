@@ -1480,8 +1480,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             Backing::Video { pte_kind, .. } => {
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                // A BAR1 window of a compressible surface would expose its raw compressed bytes.
-                if !phys_only && memory::is_turing_compressible_kind(pte_kind) {
+                // A BAR1 window, physical or mapped, of a compressible surface exposes its raw compressed bytes.
+                if memory::is_turing_compressible_kind(pte_kind) {
                     return status::NOT_SUPPORTED;
                 }
                 let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&object, offset)

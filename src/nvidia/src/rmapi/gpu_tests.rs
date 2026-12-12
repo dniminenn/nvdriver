@@ -12243,6 +12243,14 @@ mod pr10_tests {
             Ok(())
         }
         fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn kernel_video_phys(
+            &mut self,
+            _: u32,
+            offset: u64,
+            _: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Ok(0x60_0000_0000 + offset)
+        }
         fn user_map(
             &mut self,
             pages: OsToken,
@@ -15372,6 +15380,64 @@ mod pr10_tests {
             top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
             assert_eq!(
                 run_escape(&mut node, &mut os, &mut eng, who, 0x4e, &mut top, &mut []),
+                expected,
+                "handle {handle:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_physical_bar1_map_refuses_a_compressible_surface() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1083)).unwrap();
+        node.gpu_open(0).unwrap();
+        let kern = Caller {
+            owner: crate::rmapi::server::KERNEL_MODESET_OWNER,
+            admin: true,
+            pid: 0,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &kern);
+        let (st, dev) = alloc(&mut node, &kern, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // 64 KiB pages: 0x4030 COMPR_ANY (granted compressible), 0x4031 uncompressed.
+        for (handle, attr) in [(0x4030u32, (2u32 << 23) | (2 << 12)), (0x4031, 2 << 23)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            p[24..28].copy_from_slice(&attr.to_le_bytes());
+            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    kern,
+                    cl,
+                    dev,
+                    handle,
+                    memory::CLASS_VIDEO,
+                    &mut p,
+                ),
+                0
+            );
+        }
+        assert!(matches!(
+            node.classes.memory.find(cl, 0x4030).map(|m| m.backing),
+            Some(memory::Backing::Video { pte_kind, .. }) if memory::is_turing_compressible_kind(pte_kind)
+        ));
+        // NVOS33_FLAGS_MEM_SPACE_USER (0x4000): the physical BAR1 window is refused for the compressible one.
+        for (handle, expected) in [(0x4030u32, status::NOT_SUPPORTED.0), (0x4031, 0)] {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            top[44..48].copy_from_slice(&0x4000u32.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, kern, 0x4e, &mut top, &mut []),
                 expected,
                 "handle {handle:#x}"
             );

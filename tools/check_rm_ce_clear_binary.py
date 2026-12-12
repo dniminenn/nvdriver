@@ -2,11 +2,13 @@
 """Compare the Rust RM clear encoder with original 580 channelFillCePb instructions.
 
 No GPU access. Requires the user's reference binary and a compiled Rust fixture.
-Build tests/offline/rm_ce_clear_fixture.rs and pass the resulting executable with --fixture.
+Build tests/offline/rm_ce_clear_fixture.rs and pass the resulting executable with --fixture,
+as a path: --fixture ./rm_ce_clear_fixture or an absolute path.
 Only non-secure FBMEM memset with completion is claimed, not channel setup.
 """
 import argparse
 import hashlib
+import io
 import itertools
 import json
 from pathlib import Path
@@ -26,12 +28,11 @@ CHANNEL, INFO, PB = DATA, DATA + 0x1000, DATA + 0x2000
 WIDE_DIGEST = '62a48a597bd15ab16be0c19ea354bd4967069126030a398d24ea473a2128498c'
 
 
-def symbol_code(path, name):
-    with open(path, 'rb') as stream:
-        elf = ELFFile(stream)
-        symbol = elf.get_section_by_name('.symtab').get_symbol_by_name(name)[0]
-        section = elf.get_section(symbol['st_shndx'])
-        return section.data()[symbol['st_value']:symbol['st_value'] + symbol['st_size']]
+def symbol_code(data, name):
+    elf = ELFFile(io.BytesIO(data))
+    symbol = elf.get_section_by_name('.symtab').get_symbol_by_name(name)[0]
+    section = elf.get_section(symbol['st_shndx'])
+    return section.data()[symbol['st_value']:symbol['st_value'] + symbol['st_size']]
 
 
 def original_wide_prefix(code, size):
@@ -114,10 +115,10 @@ def main():
     data = Path(args.binary).read_bytes()
     if hashlib.sha256(data).hexdigest() != DIGEST:
         raise RuntimeError('unexpected reference binary SHA256')
-    code = symbol_code(args.binary, '_nv019345rm')
+    code = symbol_code(data, '_nv019345rm')
     wide_code = None
     if args.uvm_binary:
-        wide_code = symbol_code(args.uvm_binary, 'uvm_hal_volta_ce_memset_8')
+        wide_code = symbol_code(Path(args.uvm_binary).read_bytes(), 'uvm_hal_volta_ce_memset_8')
         if hashlib.sha256(wide_code).hexdigest() != WIDE_DIGEST:
             raise RuntimeError('unexpected original UVM function SHA256')
     rows = []
