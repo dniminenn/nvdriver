@@ -17,7 +17,7 @@ use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::mem_mapper::{
-    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
+    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperPoolState, MemMapperQueue,
 };
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::pid_info as pi;
@@ -653,7 +653,7 @@ const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
-static mut MM_PENDING_COUNT: u32 = 0;
+static mut MM_POOL_STATE: MemMapperPoolState = MemMapperPoolState { pending: 0, first_free: 0 };
 static mut MM_PUMP_CURSOR: usize = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
@@ -664,20 +664,20 @@ fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL) }
 }
 
-fn mm_pending_count() -> &'static mut u32 {
-    unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
+fn mm_pool_state() -> &'static mut MemMapperPoolState {
+    unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL_STATE) }
 }
 
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
     mem_mappers()[idx]
         .queue
-        .push(mm_pool(), mm_pending_count(), op)
+        .push(mm_pool(), mm_pool_state(), op)
 }
 
 fn mm_clear_queue(idx: usize) {
     mem_mappers()[idx]
         .queue
-        .clear(mm_pool(), mm_pending_count());
+        .clear(mm_pool(), mm_pool_state());
 }
 
 fn drop_mem_mapper(client: u32, object: u32) {
@@ -4970,7 +4970,7 @@ fn drain_mem_mapper(
         let mm = &mut mem_mappers()[idx];
         if !mm
             .queue
-            .apply_op_outcome(mm_pool(), mm_pending_count(), result)
+            .apply_op_outcome(mm_pool(), mm_pool_state(), result)
         {
             mm.notification_pending |= mm.queue.failed_status != 0;
             break;
@@ -9515,7 +9515,7 @@ mod tests {
             Ok(true)
         }));
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
-        assert_eq!(*mm_pending_count(), 0);
+        assert_eq!(mm_pool_state().pending, 0);
         mem_mappers()[idx] = EMPTY_MEM_MAPPER;
     }
 
