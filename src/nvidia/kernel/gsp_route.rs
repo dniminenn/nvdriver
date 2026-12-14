@@ -674,6 +674,12 @@ fn mm_push(idx: usize, op: MemMapperNode) -> bool {
         .push(mm_pool(), mm_pool_state(), op)
 }
 
+fn mm_has_room(idx: usize) -> bool {
+    mem_mappers()[idx]
+        .queue
+        .has_room(mm_pool(), mm_pool_state())
+}
+
 fn mm_clear_queue(idx: usize) {
     mem_mappers()[idx]
         .queue
@@ -5162,6 +5168,11 @@ fn handle_mem_mapper_ctrl(
             }
             processed += 1;
             continue;
+        }
+        // As stock: no room to defer it, so it is not started (a retry would start it again).
+        if !mm_has_room(idx) {
+            ret_st = ST_NOT_READY;
+            break;
         }
         remaining -= 1;
         match exec_mm_op(node, engine, mm, &op, &mut signaled_any) {

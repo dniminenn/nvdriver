@@ -141,6 +141,19 @@ impl MemMapperQueue {
         }
     }
 
+    /// Whether `push` would take an operation now: stock tests its queue for room before it
+    /// looks at an operation, and answers `NV_ERR_NOT_READY` without having started it.
+    pub fn has_room(&self, pool: &[MemMapperNode], state: &mut MemMapperPoolState) -> bool {
+        if self.q_len >= self.max_queue_size {
+            return false;
+        }
+        let len = pool.len().min(usize::from(u16::MAX));
+        let start = (state.first_free as usize).min(len);
+        let free = (start..len).find(|&i| !pool[i].used);
+        state.first_free = free.unwrap_or(len) as u32;
+        free.is_some()
+    }
+
     /// Enqueues `node` at the tail of this mapper's FIFO using a free slot from `pool`.
     pub fn push(
         &mut self,
@@ -405,6 +418,30 @@ mod tests {
                 first_free: 8
             }
         );
+    }
+
+    #[test]
+    fn queue_has_room_matches_push() {
+        let mut pool = [MemMapperNode::EMPTY; 2];
+        let mut state = MemMapperPoolState::default();
+        let mut other = MemMapperQueue::with_max_size(2);
+        let mut queue = MemMapperQueue::with_max_size(1);
+        assert!(other.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        assert!(queue.has_room(&pool, &mut state));
+        assert!(other.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+
+        // The shared pool is full: no room, as push finds.
+        assert!(!queue.has_room(&pool, &mut state));
+        assert!(!queue.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+
+        assert!(other.pop(&mut pool, &mut state).is_some());
+        assert!(queue.has_room(&pool, &mut state));
+        assert!(queue.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        assert_eq!(queue.q_tail, 1);
+
+        // The mapper's own limit.
+        assert!(other.pop(&mut pool, &mut state).is_some());
+        assert!(!queue.has_room(&pool, &mut state));
     }
 
     #[test]
