@@ -142,7 +142,10 @@ impl MemMapperQueue {
         if self.q_len >= self.max_queue_size {
             return false;
         }
-        let Some(pi) = pool.iter().position(|n| !n.used) else {
+        // Slots fill in order: starting at the pending count keeps the search short in a large pool.
+        let len = pool.len();
+        let start = (*pending_count as usize).checked_rem(len).unwrap_or(0);
+        let Some(pi) = (0..len).map(|k| (start + k) % len).find(|&i| !pool[i].used) else {
             return false;
         };
         let Ok(handle) = u16::try_from(pi + 1) else {
@@ -350,6 +353,20 @@ mod tests {
             assert_eq!(remaining, 0);
         }
         assert_eq!(next_slot, 1);
+    }
+
+    #[test]
+    fn queue_push_search_wraps_from_the_pending_count() {
+        let mut pool = [MemMapperNode::EMPTY; 4];
+        pool[2].used = true;
+        pool[3].used = true;
+        let mut queue = MemMapperQueue::with_max_size(4);
+        let mut pending = 2;
+
+        assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
+        assert_eq!(queue.q_tail, 1);
+        assert!(pool[0].used);
+        assert_eq!(pending, 3);
     }
 
     #[test]
