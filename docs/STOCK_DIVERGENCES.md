@@ -1164,14 +1164,18 @@ Existing entries keep their original numbers.
   (`compression_supported`, `map_compr_window`, `zero_compressible`).
 - **Status:** open for every chip but GA102 and GA106.
 
-### SD-1237b: a CPU mapping of video memory with a compressible kind is refused
+### SD-1237b: video memory with a compressible kind is not reached through BAR1
 
 - **Stock:** `RmMapMemory` of framebuffer memory maps it into the BAR1 VA space with the kind and the comptags of
   its memory descriptor (580.178.04 `kbusMapFbAperture_GM107`, `_kbusMapAperture_GM107` calling
   `dmaAllocMapping_HAL`, `kern_bus_gm107.c:3018` and `:3412`), so the CPU reads and writes the surface through the
-  GPU MMU as the GPU does.
+  GPU MMU as the GPU does. `nvGpuOpsBuildExternalAllocPhysAddrs` (`nv_gpu_ops.c:4313`) returns the physical
+  addresses of video memory of any kind.
 - **nvdriver:** `NV_ESC_RM_MAP_MEMORY` of video memory whose kind is compressible (0x08 to 0x0e) answers
   `NV_ERR_NOT_SUPPORTED` (0x56), for a user mapping and for a kernel client's physical one (`sent & 0x4000`).
+  The bridge for the stock `nvidia-uvm.ko` answers `nvUvmInterfaceGetExternalAllocPhysAddrs` for such memory the
+  same way: its caller makes pages of BAR1 for another device from the addresses (`get_gpu_pfns`,
+  `uvm_va_range_device_p2p.c`).
 - **Why:** the BAR1 windows of this driver are written with 4 KiB entries of an uncompressed kind, and a
   compressible entry of MMU version 2 is a page of 64 KiB or more with a comptagline (`dmaUpdateVASpace_GM107`).
   Through such a window the CPU would read the bytes as the GPU stored them, and a write would not update the
@@ -1179,7 +1183,8 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** not applicable (stock maps the surface compressed).
 - **Suspect it when:** a program gets 0x56 from mapping a surface it allocated with `NVOS32_ATTR_COMPR_ANY` or
   `COMPR_REQUIRED` on an RTX 3080/3090 or RTX 3060, and the same mapping works with `COMPR_NONE`.
-- **Code:** `src/nvidia/src/rmapi/node.rs` (`ControlNode::map_memory`, comment `stock divergence SD-1237b`).
+- **Code:** `src/nvidia/src/rmapi/node.rs` (`ControlNode::map_memory`, comment `stock divergence SD-1237b`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_phys_addrs`).
 - **Status:** open.
 
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address

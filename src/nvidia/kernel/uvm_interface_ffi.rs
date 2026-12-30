@@ -3517,6 +3517,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                     if !external_range_fits(offset, size, backing.size) {
                         return NvStatus::INVALID_ARGUMENT.0;
                     }
+                    // stock divergence SD-1237b: the caller turns these addresses into pages of BAR1 for another
+                    // device (`get_gpu_pfns`, `uvm_va_range_device_p2p.c`), where the surface is its stored bytes
+                    if backing.is_compressible() {
+                        return NvStatus::NOT_SUPPORTED.0;
+                    }
                     if let Err(st) = nv_rs_core::uvm::mmu_v2::external_mapping_attributes(
                         mapping_type,
                         0,

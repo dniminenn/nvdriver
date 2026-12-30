@@ -30001,12 +30001,13 @@ mod tests {
     fn uvm_bridge_returns_the_kind_for_the_mapping_gpu() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_dup_memory, nv_rs_uvm_iface_free_duped_handle,
-            nv_rs_uvm_iface_get_external_alloc_ptes,
+            nv_rs_uvm_iface_get_external_alloc_phys_addrs, nv_rs_uvm_iface_get_external_alloc_ptes,
         };
         use core::ptr::null_mut;
 
         let fixture = UvmFfiFixture::new();
         let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
+        let phys_refused = core::cell::Cell::new(0);
         // 0xfe stays, as in stock; so does a depth kind on the GB20x, whose entries are written in the version 2 format
         crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle, format_type| {
             let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
@@ -30023,6 +30024,20 @@ mod tests {
                 let st = nv_rs_uvm_iface_get_external_alloc_ptes(
                     vas, duped, 0, 0x1000, 0, 0, format_type, 0x1000, &mut pte, 8, &mut written, &mut remaining,
                 );
+                // The physical addresses are for a peer that reads the memory through BAR1: none for a compressible
+                // surface, whatever page tables the mapping GPU has (stock divergence SD-1237b).
+                let compressible =
+                    crate::rmapi_node::lookup_memory(client, handle).is_some_and(|memory| memory.is_compressible());
+                let (mut phys, mut phys_written, mut phys_remaining) = (0u64, 0, 0);
+                let phys_st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(
+                    vas, duped, 0, 0x1000, 0, 0x1000, &mut phys, 8, &mut phys_written, &mut phys_remaining,
+                );
+                if compressible {
+                    assert_eq!((phys_st, phys_written, phys), (status::NOT_SUPPORTED.0, 0, 0));
+                    phys_refused.set(phys_refused.get() + 1);
+                } else {
+                    assert_eq!((phys_st, phys_written), (status::OK.0, 1));
+                }
                 assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
                 if st == status::NOT_SUPPORTED.0 {
                     assert_eq!((written, pte), (0, 0));
@@ -30037,6 +30052,8 @@ mod tests {
             }
             Some(mapped_kind)
         });
+        // 0x0b on the GB20x, which maps it, and 0x08 and 0x0b on the TU104
+        assert_eq!(phys_refused.get(), 3);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
