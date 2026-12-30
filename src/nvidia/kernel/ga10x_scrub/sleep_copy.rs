@@ -325,11 +325,19 @@ unsafe impl Sync for ReservedCell {}
 /// The memory for a pending sleep, from [`reserve`].
 static RESERVED: ReservedCell = ReservedCell(core::cell::UnsafeCell::new(ReserveSlot::new()));
 
-/// The bytes of the kernel side's area; `None` when the video memory cannot be saved.
+/// The bytes of the kernel side's area; `None` when the video memory cannot be saved. That is also so on a GPU whose
+/// video memory can have a compressible kind ([`compression_supported`]): the copy takes the stored bytes of a surface
+/// at its physical address, and nothing here saves or restores its compression state, as stock does around its own
+/// copy (`fbsrBegin_GA100`, `fbsrEnd_GA100`).
 fn area_bytes(g: &Ga10xGpu) -> Option<u64> {
     let area = g.mem.int_top.saturating_sub(g.mem.int_floor);
-    (g.mem.client_last >= g.mem.client_base && is_active(g) && !g.mem.zero_fb && area != 0 && !g.mem.any_lent())
-        .then_some(area)
+    (g.mem.client_last >= g.mem.client_base
+        && is_active(g)
+        && !g.mem.zero_fb
+        && area != 0
+        && !g.mem.any_lent()
+        && !compression_supported(g))
+    .then_some(area)
 }
 
 /// What the programs may still allocate between [`reserve`] and their freeze.
@@ -701,6 +709,20 @@ pub(crate) fn selftest(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The video memory of a GPU that grants compressible kinds is not saved: the copy would take compressed surfaces as
+    /// raw bytes.
+    #[test]
+    fn a_gpu_that_grants_compressible_kinds_is_not_saved() {
+        crate::ga10x_scrub::tests::with_test_ring(0x7777_00ea, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            (g.mem.int_floor, g.mem.int_top) = (0x1000_0000, 0x1800_0000);
+            (g.mem.client_base, g.mem.client_last) = (0x1800_0000, 0x1fff_ffff);
+            assert_eq!(area_bytes(g), Some(0x800_0000));
+            g.test_set_ga102();
+            assert_eq!(area_bytes(g), None);
+        });
+    }
 
     #[test]
     fn valid_page_offset_and_sleep_buffer_page_enforce_alignment_and_bounds() {
