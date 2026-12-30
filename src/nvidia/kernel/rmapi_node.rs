@@ -14872,6 +14872,114 @@ impl Drop for TestRmapiNode {
     }
 }
 
+/// The token of the pages under the objects of [`insert_test_memory`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+const TEST_MEMORY_PAGES: u64 = 0x9000_0000;
+
+/// A client of owner 1 in `node` with `device` under it, for [`insert_test_memory`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn test_client_with_device(node: &mut Node, device: u32) -> u32 {
+    use nv_rs_core::rmapi::{
+        server::{Alloc, NoObjects},
+        status,
+    };
+    let caller = Caller {
+        owner: 1,
+        pid: std::process::id(),
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    let mut root = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
+        status::OK
+    );
+    node.server
+        .import_resource(&caller, root.new, root.new, &mut { device }, 0x80, 0xe0ac20, false)
+        .unwrap();
+    root.new
+}
+
+/// A memory object of one page with `backing` on `gpu`, as `handle` of `client` under `device`.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn insert_test_memory(
+    node: &mut Node,
+    (client, device, handle): (u32, u32, u32),
+    gpu: u32,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    use nv_rs_core::rmapi::{memory::Object, status};
+    assert_eq!(
+        node.register_external_user_pages(client, device, handle, gpu, TEST_MEMORY_PAGES, 0x1000),
+        status::OK
+    );
+    let object = node.classes.memory.remove(client, handle).unwrap();
+    node.classes.memory.insert(Object { backing, ..object }).unwrap();
+}
+
+/// A dma-buf export is addresses in BAR1 for an importing device and for a CPU mapping. Video memory with a
+/// compressible kind has none (stock divergence SD-1237b); the same memory with another kind gets as far as the lookup
+/// of its GPU, which this node does not have.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_compressible_surface_is_not_exported_as_a_dma_buf() {
+    use nv_rs_core::rmapi::{memory::Backing, status};
+    const GPU: u32 = 0x300;
+    const DEVICE: u32 = 0x2000;
+    let test_node = test_rmapi_node();
+    // SAFETY: `test_node` owns the node, and no other reference to it is live in this test.
+    let node = unsafe { &mut *test_node.node };
+    let client = test_client_with_device(node, DEVICE);
+    let mut export = |handle, pte_kind| {
+        let backing = Backing::Video {
+            offset: 0x1_0000,
+            bytes: 0x1000,
+            page: 0x1000,
+            pte_kind,
+            scatter_id: 0,
+        };
+        insert_test_memory(node, (client, DEVICE, handle), GPU, backing);
+        let mut resolved = DmabufResolved {
+            gpu_minor: 0,
+            gpu_id: 0,
+            client_owner: 0,
+            num_ranges: 0,
+            reserved: 0,
+        };
+        let mut range = DmabufRange { bar1_offset: 0, size: 0 };
+        let mut pin = DmabufPin {
+            gpu: 0,
+            scatter_id: 0,
+            offset: 0,
+            bytes: 0,
+            dyn_bar1_cookie: 0,
+            bar1_deferred: 0,
+        };
+        // SAFETY: the node is live, and every pointer is to a local of the type the function writes.
+        let st = unsafe {
+            nv_rs_rmapi_resolve_dmabuf_object(
+                node, 1, 0, true, client, handle, 0, 0x1000, &mut resolved, &mut range, 1, &mut pin,
+            )
+        };
+        st
+    };
+    crate::gsp_bringup::with_test_session(GPU, || {
+        assert_eq!(export(0x3001, 0x06), status::INVALID_STATE.0);
+        for (handle, pte_kind) in [(0x3002, 0x08), (0x3003, 0x0b), (0x3004, 0x0e)] {
+            assert_eq!(export(handle, pte_kind), status::NOT_SUPPORTED.0, "{pte_kind:#x}");
+        }
+    });
+    // before Turing these numbers are other formats, and nothing is compressed
+    assert_eq!(export(0x3005, 0x08), status::INVALID_STATE.0);
+}
+
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle, format_type)` maps the object there and returns the
 /// PTE kind it wrote, `None` for an empty entry and for a mapping refused with `NV_ERR_NOT_SUPPORTED`. `target` is in
 /// turn a GB20x, a TU104 and a GPU before Turing; the
@@ -14884,18 +14992,11 @@ pub(crate) fn check_uvm_kinds(
     depth: Option<u8>,
     mut kind_on: impl FnMut(u32, u32, u32) -> Option<u8>,
 ) {
-    use nv_rs_core::{
-        gpu::chip_arch::BootId,
-        rmapi::{
-            memory::{Backing, Object},
-            server::{Alloc, NoObjects},
-            status,
-        },
-    };
+    use nv_rs_core::{gpu::chip_arch::BootId, rmapi::memory::Backing};
     const VOLTA: u32 = 0;
     const TURING: u32 = 0x200;
     const DEVICE: u32 = 0x2000;
-    const PAGES: u64 = 0x9000_0000;
+    const PAGES: u64 = TEST_MEMORY_PAGES;
     let pinned = Backing::UserPages {
         lock: PAGES,
         pages: PAGES,
@@ -14922,57 +15023,14 @@ pub(crate) fn check_uvm_kinds(
     };
 
     let test_node = test_rmapi_node();
-    let caller = Caller {
-        owner: 1,
-        pid: std::process::id(),
-        admin: true,
-        gpu_access: u32::MAX,
-        pinned: false,
-    };
-    let mut root = Alloc {
-        root: 0,
-        parent: 0,
-        new: 0,
-        class: 0x41,
-        flags: 0,
-    };
-    {
-        // SAFETY: `test_node` owns the node, and nothing else refers to it before `kind_on` runs.
-        let server = unsafe { &mut (*test_node.node).server };
-        assert_eq!(
-            server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
-            status::OK
-        );
-        server
-            .import_resource(
-                &caller,
-                root.new,
-                root.new,
-                &mut { DEVICE },
-                0x80,
-                0xe0ac20,
-                false,
-            )
-            .unwrap();
-    }
-    let client = root.new;
+    // SAFETY: `test_node` owns the node, and nothing else refers to it before `kind_on` runs.
+    let client = test_client_with_device(unsafe { &mut *test_node.node }, DEVICE);
     let mut handle = 0x3000;
     let mut check = |cases: &[(u32, Backing, Option<u8>)], format_type| {
         for &(gpu, backing, expected) in cases {
             handle += 1;
-            {
-                // SAFETY: as above; the reference ends before `kind_on` looks the object up.
-                let node = unsafe { &mut *test_node.node };
-                assert_eq!(
-                    node.register_external_user_pages(client, DEVICE, handle, gpu, PAGES, 0x1000),
-                    status::OK
-                );
-                let object = node.classes.memory.remove(client, handle).unwrap();
-                node.classes
-                    .memory
-                    .insert(Object { backing, ..object })
-                    .unwrap();
-            }
+            // SAFETY: as above; the reference ends before `kind_on` looks the object up.
+            insert_test_memory(unsafe { &mut *test_node.node }, (client, DEVICE, handle), gpu, backing);
             assert_eq!(
                 kind_on(client, handle, format_type),
                 expected,
@@ -22912,11 +22970,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             offset: vram_offset,
             bytes,
             scatter_id,
+            pte_kind,
             ..
         } = obj.backing
         else {
             return status::NOT_SUPPORTED.0;
         };
+        // stock divergence SD-1237b: an importer and a CPU mapping reach the export through BAR1, where a compressible
+        // surface is its stored bytes
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::compressible_video_kind(obj.gpu, pte_kind) {
+            return status::NOT_SUPPORTED.0;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = pte_kind;
         let Some(end_in_obj) = offset.checked_add(size) else {
             return status::INVALID_ARGUMENT.0;
         };

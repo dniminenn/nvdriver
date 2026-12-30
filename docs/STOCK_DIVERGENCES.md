@@ -1175,16 +1175,19 @@ Existing entries keep their original numbers.
   `NV_ERR_NOT_SUPPORTED` (0x56), for a user mapping and for a kernel client's physical one (`sent & 0x4000`).
   The bridge for the stock `nvidia-uvm.ko` answers `nvUvmInterfaceGetExternalAllocPhysAddrs` for such memory the
   same way: its caller makes pages of BAR1 for another device from the addresses (`get_gpu_pfns`,
-  `uvm_va_range_device_p2p.c`).
+  `uvm_va_range_device_p2p.c`). `NV_ESC_EXPORT_TO_DMABUF_FD` of such memory answers 0x56 too: an importing device
+  and a CPU mapping of the dma-buf reach it through BAR1 (SD-34).
 - **Why:** the BAR1 windows of this driver are written with 4 KiB entries of an uncompressed kind, and a
   compressible entry of MMU version 2 is a page of 64 KiB or more with a comptagline (`dmaUpdateVASpace_GM107`).
   Through such a window the CPU would read the bytes as the GPU stored them, and a write would not update the
   compression state. Compression is granted on GA102 and GA106 only (SD-109).
 - **Stock's likely reason:** not applicable (stock maps the surface compressed).
-- **Suspect it when:** a program gets 0x56 from mapping a surface it allocated with `NVOS32_ATTR_COMPR_ANY` or
-  `COMPR_REQUIRED` on an RTX 3080/3090 or RTX 3060, and the same mapping works with `COMPR_NONE`.
+- **Suspect it when:** a program gets 0x56 from mapping or exporting a surface it allocated with
+  `NVOS32_ATTR_COMPR_ANY` or `COMPR_REQUIRED` on an RTX 3080/3090 or RTX 3060, and the same call works with
+  `COMPR_NONE`.
 - **Code:** `src/nvidia/src/rmapi/node.rs` (`ControlNode::map_memory`, comment `stock divergence SD-1237b`),
-  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_phys_addrs`).
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_phys_addrs`),
+  `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`).
 - **Status:** open.
 
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
