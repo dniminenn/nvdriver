@@ -38,6 +38,11 @@ pub fn is_image_signature(word: u32) -> bool {
 pub(super) fn is_header_signature(signature: u32) -> bool {
     [0x52494350, 0x5344504e, 0x53494752].contains(&signature)
 }
+/// `NV_PCI_DATA_EXT_REV_10` / `_11`: the `NPDE` layouts stock 580 applies. Any other revision leaves the image
+/// length and the last-image bit of the PCI data structure in force.
+pub(super) const fn npde_revision_supported(revision: u32) -> bool {
+    matches!(revision, 0x100 | 0x101)
+}
 fn put(record: &mut [u8; 0x58], offset: usize, value: u32) {
     crate::le::idx::put_u32(record, offset, value);
 }
@@ -54,7 +59,7 @@ pub(super) fn npde(
         .ok_or(SafetyError::Bounds)?
         & !0xf;
     if dword(data, extension)? != 0x4544504e
-        || ![0x100, 0x101].contains(&word(data, extension + 4)?)
+        || !npde_revision_supported(word(data, extension + 4)?.into())
     {
         return Ok((blocks, last, 0));
     }
@@ -228,7 +233,7 @@ fn npde_declared_len_fits(data: &[u8], npde_ext: u32, bound: u32) -> bool {
     let Ok(rev) = word(data, npde_ext + 4) else {
         return false;
     };
-    if ![0x100, 0x101].contains(&rev) {
+    if !npde_revision_supported(rev.into()) {
         return true;
     }
     let Ok(length) = word(data, npde_ext + 6) else {

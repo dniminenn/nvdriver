@@ -2143,6 +2143,27 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`cut_binds`).
 - **Status:** open.
 
+### SD-1173v: the VBIOS read from the PROM refuses three layouts that stock does not check
+
+- **Stock:** `kgspExtractVbiosFromRom_TU102` (580.178.04 `kernel_gsp_vbios_tu102.c`, `_nv041266rm`) finds the length
+  of the PROM image chain with `s_locateExpansionRoms` and copies that many bytes from the first image. Three inputs
+  are not checked. A non-last image of length 0 keeps the walk on the same image for ever. A chain of length 0, and a
+  chain that begins at the offset an IFR header names and ends past the 1 MiB PROM window, are copied as they are.
+  The ROM directory of an IFR version 3 header is taken at the flash status offset plus 4096, a 32-bit sum that can
+  wrap (`s_romImgFindPciHeader_TU102`).
+- **nvdriver:** `vbios_extent` ends the walk at the zero-length image (`NonProgressing`). `VbiosExtent::copy_range`
+  refuses an empty range, a range that is not whole PROM words and a range that ends past the window. The IFR decode,
+  shared with `_nv059939rm` (`rom_descriptors::lookup_base`), refuses a directory offset that does not fit 32 bits,
+  reported here as `NV_ERR_INVALID_OFFSET`. In each case the GSP-RM boot fails before FWSEC is searched.
+- **Why:** a first open that never returns, a read of the registers behind the PROM window and a directory found
+  through a wrapped offset are each worse than a boot that fails with its reason in the log.
+- **Stock's likely reason:** guess: no shipped PROM has one of these layouts.
+- **Suspect it when:** a GPU that boots GSP-RM through FWSEC (Turing to Ada) fails its first open with
+  `VBIOS: PROM image chain refused` or `VBIOS: PROM image chain outside the window` where stock boots or hangs.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`vbios_extent`, `VbiosExtent::copy_range`, comment `stock divergence
+  SD-1173v`), `src/nvidia/kernel/ga10x_gsp.rs` (`vbios_copy`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
