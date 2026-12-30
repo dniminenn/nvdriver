@@ -22,9 +22,9 @@ use core::ffi::c_void;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
-use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::mmu::compr_pte;
 use nv_rs_core::rmapi::memory::is_turing_compressible_kind;
+use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
