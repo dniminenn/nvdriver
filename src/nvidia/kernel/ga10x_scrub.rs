@@ -488,6 +488,12 @@ fn compression_supported(g: &Ga10xGpu) -> bool {
         })
 }
 
+/// Whether the video memory of `gpu_id` with a compressible kind can hold compressed bytes: a GPU of this route for
+/// which [`compression_supported`] is true. Elsewhere such a kind is granted only as a number.
+pub(crate) fn grants_compression(gpu_id: u32) -> bool {
+    crate::ga10x::get(gpu_id).is_some_and(|g| compression_supported(g))
+}
+
 /// The comptagline mode of `NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (`kgmmuFieldSetKindCompTags_IMPL`
 /// needs one of the two); 0 when GSP-RM reports neither or disables compbit backing.
 #[inline(never)]

@@ -2874,6 +2874,15 @@ impl ExternalMemory {
         false
     }
 
+    /// [`Self::is_compressible`] memory of a GPU that compresses it (`ga10x_scrub::grants_compression`): another GPU
+    /// reaches it through its owner, past the owner's compression state, and would read the stored bytes.
+    pub fn owner_compresses(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return self.is_compressible() && crate::ga10x_scrub::grants_compression(self.gpu);
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
+
     /// The PTE kind of the memory when `gpu` maps it (`memdescGetPteKindForGpu`). The bridge returns it as it is;
     /// integrated UVM's leaf writers then turn Volta's 0xfe into 6 from Turing on ([`crate::gsp_route::ga10x_kind`]).
     pub fn pte_kind_on(&self, gpu: u32) -> u8 {

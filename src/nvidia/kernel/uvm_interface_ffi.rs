@@ -3408,12 +3408,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     let token_or_vram = backing.address;
                     // An MMU version 2 entry of a compressible kind needs a comptagline
                     // (`kgmmuFieldSetKindCompTags_IMPL`) and is a page of 64 KiB or more; the entries made here are
-                    // 4 KiB ones without it. Stock divergence SD-1237.
-                    if backing.is_compressible() && !crate::gsp_route::mmu_v3(vas_gpu_id) {
-                        return NV_ERR_NOT_SUPPORTED.0;
-                    }
+                    // 4 KiB ones without it. Stock divergence SD-1237. Another GPU reaches the memory through its
+                    // owner, past the owner's compression state: refused where the owner compresses.
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
+                    if (backing.is_compressible() && !crate::gsp_route::mmu_v3(vas_gpu_id))
+                        || (backing.owner_compresses() && is_peer_vram)
+                    {
+                        return NV_ERR_NOT_SUPPORTED.0;
+                    }
                     let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
                         mapping_type,
                         caching_type,

@@ -1183,7 +1183,8 @@ Existing entries keep their original numbers.
 - **Why:** the BAR1 windows of this driver are written with 4 KiB entries of an uncompressed kind, and a
   compressible entry of MMU version 2 is a page of 64 KiB or more with a comptagline (`dmaUpdateVASpace_GM107`).
   Through such a window the CPU would read the bytes as the GPU stored them, and a write would not update the
-  compression state. Compression is granted on GA102 and GA106 only (SD-109).
+  compression state. On the GA10x route compression is granted on GA102 and GA106 only; the GSP-RM sessions of
+  `gsp_bringup` keep it too (SD-109), and their memory with such a kind is refused here in the same way.
 - **Stock's likely reason:** not applicable (stock maps the surface compressed).
 - **Suspect it when:** a program gets 0x56 from mapping or exporting a surface it allocated with
   `NVOS32_ATTR_COMPR_ANY` or `COMPR_REQUIRED` on an RTX 3080/3090 or RTX 3060, and the same call works with
@@ -1852,13 +1853,17 @@ Existing entries keep their original numbers.
 - **nvdriver:** integrated UVM answers `UVM_MAP_EXTERNAL_ALLOCATION` of video memory whose kind is compressible
   (0x08 to 0x0e) with `NV_ERR_NOT_SUPPORTED` (0x56) when the GPU VA space has MMU version 2 page tables, before it
   removes an overlapping mapping. The answer is the same for every format and compression type asked for. An MMU
-  version 3 space (Hopper and later) maps it as before: its entries have no comptagline. The bridge for the stock
-  `nvidia-uvm.ko` answers `nvUvmInterfaceGetExternalAllocPtes` the same way, before it writes an entry.
+  version 3 space (Hopper and later) maps such memory of its own GPU as before: its entries have no comptagline.
+  The space of another GPU than the owner gets 0x56 whatever its page tables when the owner is a GA102 or GA106
+  of the GA10x route, which compresses such memory; a peer's compressible kind from any other GPU is mapped as
+  SD-52 says. The bridge for the stock `nvidia-uvm.ko` answers `nvUvmInterfaceGetExternalAllocPtes` the same way,
+  before it writes an entry.
 - **Why:** the leaf writers of integrated UVM make 4 KiB and 2 MiB entries without a comptagline, and the bridge
   makes 4 KiB entries without one. A compressible
   entry of MMU version 2 needs one and is a page of 64 KiB or more (`dmaUpdateVASpace_GM107`,
   `kgmmuFieldSetKindCompTags_IMPL`), and an entry with an uncompressed kind would show the compressed bytes of the
-  surface. Compression is granted on GA102 and GA106 since this change (SD-109).
+  surface. A peer GPU reaches the memory through its owner, past the owner's compression state. Compression is
+  granted on GA102 and GA106 since this change (SD-109).
 - **Stock's likely reason:** not applicable (stock maps the surface compressed).
 - **Suspect it when:** a CUDA or NVDEC/NVENC interop program that maps a Vulkan or OpenGL image into its UVM space
   fails on an RTX 3080/3090 or RTX 3060 with status 0x56 from the external mapping, and works with the same image
