@@ -14972,12 +14972,11 @@ fn a_compressible_surface_is_not_exported_as_a_dma_buf() {
             bar1_deferred: 0,
         };
         // SAFETY: the node is live, and every pointer is to a local of the type the function writes.
-        let st = unsafe {
+        unsafe {
             nv_rs_rmapi_resolve_dmabuf_object(
                 node, 1, 0, true, client, handle, 0, 0x1000, &mut resolved, &mut range, 1, &mut pin,
             )
-        };
-        st
+        }
     };
     crate::gsp_bringup::with_test_session(GPU, || {
         assert_eq!(export(0x3001, 0x06), status::INVALID_STATE.0);
