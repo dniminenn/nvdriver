@@ -16,6 +16,10 @@ use nv_rs_abi::NvStatus;
 
 #[allow(clippy::struct_excessive_bools)]
 struct Scripted {
+    /// The kind of every synchronous scrub.
+    kinds: Vec<u8>,
+    /// Compressible kinds cannot be scrubbed, as on a chip without the window.
+    no_compr_scrub: bool,
     active: bool,
     sem: u32,
     next_seq: u32,
@@ -44,6 +48,8 @@ struct Scripted {
 impl Scripted {
     fn live() -> Self {
         Self {
+            kinds: Vec::new(),
+            no_compr_scrub: false,
             active: true,
             sem: 0,
             next_seq: 1,
@@ -267,9 +273,13 @@ impl Engine for Scripted {
         gpu: u32,
         offset: u64,
         bytes: u64,
-        _: u8,
+        pte_kind: u8,
         _: &dyn super::channel::RunlistOwner,
     ) -> NvStatus {
+        self.kinds.push(pte_kind);
+        if self.no_compr_scrub && memory::is_turing_compressible_kind(pte_kind) {
+            return status::NOT_SUPPORTED;
+        }
         self.video_scrub_sync_zero(gpu, offset, bytes)
     }
     fn async_scrub_video_memory(&mut self, _: u32, offset: u64, bytes: u64) {
@@ -1357,6 +1367,55 @@ fn active_ce_hold_recovery_preserves_inflight_scrubbing_spans() {
     .unwrap();
     assert_clean_at(g0, 0);
     assert_eq!(engine.waits, [1]);
+}
+
+/// A clean frame was zeroed by a physical memset, which leaves compression state behind: a compressible grant of it is
+/// scrubbed again through its kind, and keeps the kind.
+#[test]
+fn clean_grant_is_rescrubbed_only_for_a_compressible_kind() {
+    // (supported, clean, kind asked, compr_req) -> (result, kind granted, scrubs)
+    let cases: [(bool, bool, u8, u32, Result<(), NvStatus>, u8, &[u8]); 7] = [
+        (true, true, 0x08, 2, Ok(()), 0x08, &[0x08]),
+        (true, true, 0x08, 1, Ok(()), 0x08, &[0x08]),
+        (true, true, 0x06, 0, Ok(()), 0x06, &[]),
+        (true, false, 0x06, 0, Ok(()), 0x06, &[0x06]),
+        (false, true, 0x08, 2, Ok(()), 0x06, &[0x08]),
+        (false, false, 0x08, 2, Ok(()), 0x06, &[0x08, 0x06]),
+        (
+            false,
+            true,
+            0x08,
+            1,
+            Err(status::NOT_SUPPORTED),
+            0x08,
+            &[0x08],
+        ),
+    ];
+    for (supported, clean, asked, compr_req, want, kind, scrubs) in cases {
+        let (mut table, mut scripted) = armed();
+        free_frame(&mut table, &mut scripted);
+        let video = match grant(&mut table, &mut scripted).unwrap() {
+            memory::ScrubGrant::Clean(video) => video,
+            other => panic!("expected Clean, got {other:?}"),
+        };
+        let mut engine = Scripted::live();
+        engine.no_compr_scrub = !supported;
+        let channels = channel::Table::new();
+        let (mut got, mut reply) = (asked, video_block());
+        let res = gpu::scrub_grant(
+            &table,
+            &mut engine,
+            &channels,
+            7,
+            &video,
+            clean,
+            compr_req,
+            &mut got,
+            &mut reply,
+        );
+        assert_eq!((res, got), (want, kind), "{supported} {clean} {asked:#x}");
+        assert_eq!(engine.kinds, scrubs, "{supported} {clean} {asked:#x}");
+    }
 }
 
 /// `zero_granted_video` returns `Ok(())` when the engine zeroes the span and `Err` when

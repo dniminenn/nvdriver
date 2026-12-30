@@ -7895,6 +7895,45 @@ fn clean_grant_compr(pte_kind: u8, compr_req: u32) -> ComprPolicy {
     }
 }
 
+/// Zeroes a client grant before it is handed out. `clean`: the frames finished scrubbing already
+/// (spec 5.2 lines 697-698), so VRAM is not written, except for a compressible kind: the physical CE
+/// memset of a free does not clear the compression bit cache.
+///
+/// Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`): when the engine cannot
+/// perform compression-aware scrubbing (`NOT_SUPPORTED`), falls back to the matching uncompressed Turing+
+/// kind, clears the granted compression and ZBC flags in `reply`, and scrubs with the uncompressed kind
+/// unless the frames are clean. `COMPR_REQUIRED` (`compr_req == 1`) fails closed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scrub_grant<A: RmAlloc>(
+    memory: &memory::Table<A>,
+    engine: &mut dyn Engine,
+    channels: &dyn channel::RunlistOwner,
+    gpu: u32,
+    granted: &memory::Video,
+    clean: bool,
+    compr_req: u32,
+    pte_kind: &mut u8,
+    reply: &mut [u8],
+) -> Result<(), NvStatus> {
+    if clean && !memory::is_turing_compressible_kind(*pte_kind) {
+        return Ok(());
+    }
+    let res = channel::zero_granted_video(memory, engine, channels, gpu, granted, *pte_kind);
+    if res != Err(status::NOT_SUPPORTED)
+        || !matches!(
+            clean_grant_compr(*pte_kind, compr_req),
+            ComprPolicy::Downgrade
+        )
+    {
+        return res;
+    }
+    *pte_kind = downgrade_compressible(reply);
+    if clean {
+        return Ok(());
+    }
+    channel::zero_granted_video(memory, engine, channels, gpu, granted, *pte_kind)
+}
+
 /// Rewrites `reply` to the uncompressed kind. Does not touch VRAM.
 fn downgrade_compressible(reply: &mut [u8]) -> u8 {
     let alloc_kind = get(reply, 4);
@@ -15501,40 +15540,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(st) => return st,
         };
         let mut pte_kind = granted.pte_kind;
-        // Clean grant: the frames finished scrubbing before they were handed out.
-        // Spec 5.2 lines 697-698. Do not write VRAM, except for a compressible kind: the
-        // physical CE memset of a free does not clear the compression bit cache.
-        let compressible = memory::is_turing_compressible_kind(pte_kind);
-        let scrub_res = if skip_vram_scrub && !compressible {
-            Ok(())
-        } else {
-            let engine = &mut *self.engine;
-            let channels = &self.classes.channels;
-            let memory = &self.classes.memory;
-            let mut scrub_res =
-                channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
-            // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`, stock divergence SD-109),
-            // fall back to the matching uncompressed Turing+ kind, clear the granted compression
-            // and ZBC flags in `reply`, and scrub with the uncompressed kind unless the frames
-            // are clean. `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
-            if scrub_res == Err(status::NOT_SUPPORTED)
-                && matches!(
-                    clean_grant_compr(pte_kind, compr_req),
-                    ComprPolicy::Downgrade
-                )
-            {
-                pte_kind = downgrade_compressible(&mut reply);
-                scrub_res = if skip_vram_scrub {
-                    Ok(())
-                } else {
-                    channel::zero_granted_video(
-                        memory, engine, channels, gpu_id, &granted, pte_kind,
-                    )
-                };
-            }
-            scrub_res
-        };
+        let scrub_res = scrub_grant(
+            &self.classes.memory,
+            &mut *self.engine,
+            &self.classes.channels,
+            gpu_id,
+            &granted,
+            skip_vram_scrub,
+            compr_req,
+            &mut pte_kind,
+            &mut reply,
+        );
         if let Err(scrub_status) = scrub_res {
             self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
