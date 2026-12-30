@@ -2865,6 +2865,15 @@ impl ExternalMemory {
         block
     }
 
+    /// Video memory that was granted a compressible kind: its bytes are only what was written through a mapping with
+    /// that kind and a comptagline per page.
+    pub fn is_compressible(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return self.is_video && crate::gsp_route::compressible_video_kind(self.gpu, self.pte_kind);
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
+
     /// The PTE kind of the memory when `gpu` maps it (`memdescGetPteKindForGpu`). The bridge returns it as it is;
     /// integrated UVM's leaf writers then turn Volta's 0xfe into 6 from Turing on ([`crate::gsp_route::ga10x_kind`]).
     pub fn pte_kind_on(&self, gpu: u32) -> u8 {

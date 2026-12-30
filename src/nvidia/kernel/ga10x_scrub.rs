@@ -58,6 +58,11 @@ const LONG_PUSH_OFF: u64 = SEM_OFF + 0x400;
 const RING_BYTES: u64 = SEM_OFF + 0x1000;
 const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 
+/// The framebuffer mapped 1:1 with the scrubber kind (`memmgrMemUtilsMapFbAlias_GM107` with
+/// `memmgrGetPteKindForScrubber_TU102`), in the scrubber's own VA space. Only a write through that kind resets
+/// compression state; a physical memset does not.
+const FB_COMPR_VA: u64 = 0x80_0000_0000;
+
 /// `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + NV_VIRTUAL_FUNCTION_DOORBELL` (`0x00b8_0000 + 0x3_0090`),
 /// shared across Turing through Blackwell (`kfifoUpdateUsermodeDoorbell_{TU102,GA100}`).
 pub(crate) const VF_DOORBELL: u32 = 0x00bb_0090;
@@ -131,6 +136,8 @@ pub(crate) struct CeScrubber {
     mthd_pa: u64,
     mthd_size: u64,
     ring: DmaBuf,
+    /// [`FB_COMPR_VA`] is mapped in the live channel's VA space.
+    compr_window: bool,
     gp_put: u32,
     seq: u32,
     /// Last seq submitted to the CE. `0` means nothing has been submitted. The next seq is
@@ -267,6 +274,7 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
 #[inline(never)]
 fn retire(g: &mut Ga10xGpu) -> bool {
     g.scrub.state = STATE_FAILED;
+    g.scrub.compr_window = false;
     g.scrub.needs_release = true;
     g.scrub.retire_clean = false;
     if g.scrub.client_live {
@@ -471,6 +479,73 @@ fn alloc_userd(g: &mut Ga10xGpu) -> Option<u64> {
     Some(pa)
 }
 
+/// Chips whose compressible mappings this driver writes: GA102 and GA106.
+fn compression_supported(g: &Ga10xGpu) -> bool {
+    !g.gmc()
+        && g.boot_id().profile().is_some_and(|p| {
+            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere
+                && matches!(p.boot42_impl, 2 | 6)
+        })
+}
+
+/// The comptagline mode of `NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (`kgmmuFieldSetKindCompTags_IMPL`
+/// needs one of the two); 0 when GSP-RM reports neither or disables compbit backing.
+#[inline(never)]
+fn comptag_mode(g: &mut Ga10xGpu) -> u8 {
+    let Ok(mut pb) = crate::ga10x_mem::params(40) else {
+        return 0;
+    };
+    let p = &mut pb.get()[..40];
+    fw::zero(p);
+    if g.internal_control(0x2080_0a1c, p).is_err() {
+        return 0;
+    }
+    let (one, raw, no_backing) = (p[0] != 0, p[2] != 0, p[3] != 0);
+    ga10x_gsp::note(
+        g.pci,
+        b"compression: memory system (one-to-one, raw, compbit backing off, page shift)\0",
+        u64::from(one),
+        u64::from(raw),
+        u64::from(no_backing),
+        u64::from(fw::rd32(p, 24).unwrap_or(0)),
+    );
+    match (no_backing, raw, one) {
+        (true, _, _) => 0,
+        (_, true, _) => crate::ga10x_mem::COMPTAG_RAW,
+        (_, _, true) => crate::ga10x_mem::COMPTAG_ONE_TO_ONE,
+        _ => 0,
+    }
+}
+
+/// Maps the framebuffer at [`FB_COMPR_VA`] in whole 64 KiB pages. `Ok` without a window on a chip or memory
+/// system that has no compression here.
+#[inline(never)]
+fn map_compr_window(g: &mut Ga10xGpu, root: u64) -> Result<(), i32> {
+    if !compression_supported(g) {
+        return Ok(());
+    }
+    if g.mem.comptag_mode == 0 {
+        g.mem.comptag_mode = comptag_mode(g);
+    }
+    if g.mem.comptag_mode == 0 {
+        return Ok(());
+    }
+    g.mem.map4k_range_vram(
+        root,
+        FB_COMPR_VA,
+        0,
+        compr_window_bytes(g) >> 12,
+        nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC,
+    )?;
+    g.scrub.compr_window = true;
+    Ok(())
+}
+
+/// The framebuffer bytes [`FB_COMPR_VA`] maps: whole 64 KiB pages.
+fn compr_window_bytes(g: &Ga10xGpu) -> u64 {
+    g.mem.info.fb_length & !(nv_rs_core::mmu::compr_pte::PAGE_64K - 1)
+}
+
 #[inline(never)]
 fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     let (chan_class, copy_class) = g.scrub_ce_classes().ok_or(EINVAL)?;
@@ -543,6 +618,17 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
             ring_dma + page * 0x1000,
             true,
         )?;
+    }
+    // Optional: without it, compressible requests get an uncompressed kind.
+    if let Err(e) = map_compr_window(g, root) {
+        ga10x_gsp::note(
+            g.pci,
+            b"compression: scrubber window not mapped, no compressible grants (errno)\0",
+            e as u64,
+            0,
+            0,
+            0,
+        );
     }
     g.fb_flush()?;
     g.mem.tlb_invalidate(root)?;
@@ -715,6 +801,67 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         rem -= covered;
     }
     Ok(())
+}
+
+/// What a scrub of a range granted with a compressible kind came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComprScrub {
+    Done,
+    /// No way to reset compression state here: the caller grants an uncompressed kind instead.
+    Unsupported,
+    Failed,
+}
+
+/// Zeroes a range granted with a compressible kind through [`FB_COMPR_VA`] and waits for it. The push goes behind
+/// the queued scrubs of earlier frees, as every push of the channel does. A push that fails retires the channel:
+/// what it has written by then are zeroes.
+#[inline(never)]
+pub(crate) fn zero_compressible(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> ComprScrub {
+    if (phys | bytes) & (nv_rs_core::mmu::compr_pte::PAGE_64K - 1) != 0 {
+        return ComprScrub::Unsupported;
+    }
+    if !activate(g) || !g.scrub.compr_window {
+        return ComprScrub::Unsupported;
+    }
+    if phys
+        .checked_add(bytes)
+        .is_none_or(|end| end > compr_window_bytes(g))
+    {
+        return ComprScrub::Failed;
+    }
+    let (mut cur, mut rem) = (phys, bytes);
+    while rem > 0 {
+        // Before any push of this chunk: a full ring that does not drain starts nothing.
+        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
+            if e != ETIMEDOUT {
+                let _ = retire(g);
+            }
+            return ComprScrub::Failed;
+        }
+        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        // SAFETY: the caller holds the RM API node's lock, and the scratch is not used past the encoding.
+        let encoded = unsafe {
+            ce::encode_virtual_memset_zero_push(FB_COMPR_VA + cur, rem, SCRUB_SEM_VA, seq, true, slot_scratch())
+        };
+        let Some((dwords, covered)) = encoded.filter(|&(d, c)| d != 0 && c != 0 && c <= rem) else {
+            return ComprScrub::Failed;
+        };
+        if let Err(e) = submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US) {
+            ga10x_gsp::error(
+                g.pci,
+                b"compressible scrub timeout/error, retiring (errno, phys, bytes, seq)\0",
+                e as u64,
+                cur,
+                covered,
+                u64::from(seq),
+            );
+            let _ = retire(g);
+            return ComprScrub::Failed;
+        }
+        cur += covered;
+        rem -= covered;
+    }
+    ComprScrub::Done
 }
 
 /// Copies between video memory and system memory on the scrub channel and waits for the end.
@@ -2079,6 +2226,49 @@ pub(crate) mod tests {
             // the runs need more than the buffer has
             let runs = [nv_rs_core::rmapi::memory::Extent { base: 0, last: 4 * MIB }];
             assert_eq!(sleep_copy::copy_runs(g, runs.into_iter(), &buffer, true), Err(EINVAL));
+        });
+    }
+
+    /// A range granted with a compressible kind is zeroed through the window, where the write also resets its compression
+    /// state (stock `memmgrMemUtilsMapFbAlias_GM107`, `memmgrGetPteKindForScrubber_TU102`): whole 64 KiB pages inside
+    /// the window, one push for each gibibyte, each waited for. Without the window nothing is pushed and the caller
+    /// grants an uncompressed kind.
+    #[test]
+    fn a_compressible_range_is_zeroed_through_the_window() {
+        const MIB: u64 = 1 << 20;
+        with_test_ring(0x7777_00e9, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            g.mem.info.fb_length = (10 << 30) + 0x8000;
+            assert!(zero_compressible(g, 2 * MIB, 0x1_0000) == ComprScrub::Unsupported, "no window");
+            g.scrub.compr_window = true;
+            assert_eq!(compr_window_bytes(g), 10 << 30);
+            for (phys, bytes) in [(2 * MIB + 0x1000, 0x1_0000), (2 * MIB, 0x1000)] {
+                assert!(zero_compressible(g, phys, bytes) == ComprScrub::Unsupported, "{phys:#x} {bytes:#x}");
+            }
+            for (phys, bytes) in [((10 << 30) - 0x1_0000, 0x2_0000), (u64::MAX & !0xffff, 0x1_0000)] {
+                assert!(zero_compressible(g, phys, bytes) == ComprScrub::Failed, "{phys:#x} {bytes:#x}");
+            }
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (0, STATE_ACTIVE), "nothing was pushed");
+
+            // the semaphore says that both pushes have ended
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 2).expect("semaphore");
+            let bytes = ce::MAX_PUSH_BYTES + 0x1_0000;
+            assert!(zero_compressible(g, 2 * MIB, bytes) == ComprScrub::Done);
+            assert_eq!(g.scrub.last_submit, 2);
+            for (i, (phys, rest)) in (0..).zip([(2 * MIB, bytes), (2 * MIB + ce::MAX_PUSH_BYTES, 0x1_0000)]) {
+                // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                let words = unsafe { slot_scratch() };
+                let (dwords, covered) =
+                    ce::encode_virtual_memset_zero_push(FB_COMPR_VA + phys, rest, SCRUB_SEM_VA, i + 1, true, words)
+                        .expect("encode");
+                assert_eq!(covered, rest.min(ce::MAX_PUSH_BYTES));
+                assert_eq!(ring_push(g, u64::from(i)), (PB_OFF + u64::from(i) * PB_SLOT_BYTES, words[..dwords].to_vec()));
+            }
+
+            // a push that does not end retires the channel, and its window goes with it
+            assert!(zero_compressible(g, 2 * MIB, 0x1_0000) == ComprScrub::Failed);
+            assert_eq!((g.scrub.last_submit, g.scrub.state, g.scrub.compr_window), (3, STATE_FAILED, false));
+            assert!(zero_compressible(g, 2 * MIB, 0x1_0000) == ComprScrub::Unsupported);
         });
     }
 

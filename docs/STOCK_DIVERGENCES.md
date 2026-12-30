@@ -1132,7 +1132,7 @@ Existing entries keep their original numbers.
   `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
 - **Status:** open.
 
-### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
+### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed, except on GA102 and GA106
 - **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
   (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
   0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back) and scrubs it with a compressible kind
@@ -1141,23 +1141,28 @@ Existing entries keep their original numbers.
   620.85.02 on an RTX 3090 answers the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr
   0x01002000, attr2 0x4) with attr 0x11001000, attr2 0x6, format 0x08.
 - **nvdriver:** with `ga10x_gsp=1` the asynchronous scrubber (`ga10x_scrub`) is up, so client video allocations
-  (class 0x40) come back as clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch
-  (`clean_grant_compr`, `downgrade_compressible`) rewrites a compressible kind to the uncompressed one, because that
-  scrubber zeroes through the physical aperture and leaves the compression bits alone: attr 0x11000000
-  (`COMPR_NONE`), attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` fails with NOT_SUPPORTED. When the
-  scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the compressible kind
-  and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their scrubber has a BAR1
-  scratch window.
-- **Why:** there is no compression-aware scrub on that route; a compressible surface zeroed with an uncompressed kind
-  could read back stale compressed data.
+  (class 0x40) come back as clean grants (`ScrubGrant::Clean`): zeroed through the physical aperture when they were
+  freed, which leaves the compression bits alone. On GA102 and GA106, when GSP-RM's memory system reports a
+  comptagline mode (`NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG`), the scrubber maps the framebuffer in its own VA
+  space with kind 0x09 (`map_compr_window`, stock `memmgrMemUtilsMapFbAlias_GM107`) and `Bound::video_memory` zeroes a
+  compressible grant again through that window (`zero_compressible`), so the grant keeps its kind as in stock. On every
+  other chip of the route, and where the window is missing (no comptagline mode, a scrubber that is down, a grant
+  that is not whole 64 KiB pages), the scrub answers NOT_SUPPORTED and `video_memory` (`clean_grant_compr`,
+  `downgrade_compressible`) rewrites a compressible kind to the uncompressed one: attr 0x11000000 (`COMPR_NONE`),
+  attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` then fails with NOT_SUPPORTED. The GSP-RM sessions
+  of `gsp_bringup` keep compression when their scrubber has a BAR1 scratch window.
+- **Why:** outside GA102 and GA106 there is no compression-aware scrub on that route, and the comptagline a
+  compressible PTE needs has been checked against stock only for those two chips; a compressible surface zeroed with an
+  uncompressed kind could read back stale compressed data.
 - **Stock's likely reason:** guess: memory bandwidth, and ZBC fast clears, which need a compressible surface.
 - **Suspect it when:** a graphics or video workload passes on stock and fails or runs slower here, and the capture
   shows `COMPR_ANY` allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode QP
   feedback, where this is the only allocation-level difference before the first failing query; not confirmed as the
   cause).
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`, `clean_grant_compr`, `downgrade_compressible`),
-  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`).
-- **Status:** open.
+  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`), `src/nvidia/kernel/ga10x_scrub.rs`
+  (`compression_supported`, `map_compr_window`, `zero_compressible`).
+- **Status:** open for every chip but GA102 and GA106.
 
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
@@ -1805,6 +1810,29 @@ Existing entries keep their original numbers.
   CUDA program runs `nvidia-modprobe` and klog has "no nvidia-uvm character device".
 - **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_chardev_create`, comment `stock divergence SD-252`),
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
+- **Status:** open.
+
+### SD-1237: UVM does not map video memory of a compressible kind into an MMU version 2 space
+
+- **Stock:** `nvGpuOpsBuildExternalAllocPtes` (580.178.04 `nv_gpu_ops.c:3863-4290`) builds the entries of an external
+  mapping of compressible video memory with the compressible kind and its comptagline
+  (`kgmmuFieldSetKindCompTags`, `nv_gpu_ops.c:4271`) at the page size of the allocation; it refuses only a caller that
+  asks for another page size (`nv_gpu_ops.c:3993-3997`). `UvmGpuCompressionTypeEnabledNoPlc` picks the DISABLE_PLC
+  kind (`nv_gpu_ops.c:3691-3700`).
+- **nvdriver:** integrated UVM answers `UVM_MAP_EXTERNAL_ALLOCATION` of video memory whose kind is compressible
+  (0x08 to 0x0e) with `NV_ERR_NOT_SUPPORTED` (0x56) when the GPU VA space has MMU version 2 page tables, before it
+  removes an overlapping mapping. The answer is the same for every format and compression type asked for. An MMU
+  version 3 space (Hopper and later) maps it as before: its entries have no comptagline.
+- **Why:** the leaf writers of integrated UVM make 4 KiB and 2 MiB entries without a comptagline. A compressible
+  entry of MMU version 2 needs one and is a page of 64 KiB or more (`dmaUpdateVASpace_GM107`,
+  `kgmmuFieldSetKindCompTags_IMPL`), and an entry with an uncompressed kind would show the compressed bytes of the
+  surface. Compression is granted on GA102 and GA106 since this change (SD-109).
+- **Stock's likely reason:** not applicable (stock maps the surface compressed).
+- **Suspect it when:** a CUDA or NVDEC/NVENC interop program that maps a Vulkan or OpenGL image into its UVM space
+  fails on an RTX 3080/3090 or RTX 3060 with status 0x56 from the external mapping, and works with the same image
+  allocated without compression.
+- **Code:** `src/nvidia/kernel/uvm_node.rs` (`SysmemPageTree::external_leaf_kind`, comment
+  `stock divergence SD-1237`; `KernelUvmBackend::external_layout_supported`).
 - **Status:** open.
 
 ## GSP

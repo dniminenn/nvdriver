@@ -19217,6 +19217,13 @@ impl Engine for LiveEnginePool {
                 Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
                 None => {}
             }
+        } else {
+            use crate::ga10x_scrub::ComprScrub;
+            match crate::gsp_route::zero_video_compressible(gpu, offset, bytes) {
+                Some(ComprScrub::Done) => return status::OK,
+                Some(ComprScrub::Failed) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                Some(ComprScrub::Unsupported) | None => {}
+            }
         }
         #[cfg(not(nv_rs_edu_guest))]
         if self.by_gpu_mut(gpu).is_none()
@@ -19226,8 +19233,9 @@ impl Engine for LiveEnginePool {
                 gpu, offset, bytes, clear_cbc,
             );
         }
-        // Stock divergence SD-109: the GA10x route has no compression-aware scrub, so a compressible
-        // kind is refused here and the allocation falls back to the uncompressed kind.
+        // Stock divergence SD-109: the GA10x route has a compression-aware scrub on GA102 and GA106 only
+        // (`ga10x_scrub::zero_compressible`), so elsewhere a compressible kind is refused here and the
+        // allocation falls back to the uncompressed kind.
         if clear_cbc {
             return status::NOT_SUPPORTED;
         }

@@ -7876,10 +7876,8 @@ pub const VA_SPACES: usize = 256;
 pub const P2P_OBJECTS: usize = 8;
 pub const P2P_LINKS: usize = 32;
 
-/// What a clean scrub grant does with a compressible PTE kind.
-/// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
-/// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
-/// Stock divergence SD-109.
+/// What a grant does with a compressible PTE kind whose compression state the engine cannot reset (stock divergence
+/// SD-109): `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades.
 enum ComprPolicy {
     Reject,
     Downgrade,
@@ -15503,18 +15501,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(st) => return st,
         };
         let mut pte_kind = granted.pte_kind;
-        let scrub_res = if skip_vram_scrub {
-            // Clean grant: the frames finished scrubbing before they were handed out.
-            // Spec 5.2 lines 697-698. Do not write VRAM. A compressible kind still cannot
-            // be handed out: physical CE memset does not clear the compression bit cache.
-            match clean_grant_compr(pte_kind, compr_req) {
-                ComprPolicy::Reject => Err(status::NOT_SUPPORTED),
-                ComprPolicy::Downgrade => {
-                    pte_kind = downgrade_compressible(&mut reply);
-                    Ok(())
-                }
-                ComprPolicy::Keep => Ok(()),
-            }
+        // Clean grant: the frames finished scrubbing before they were handed out.
+        // Spec 5.2 lines 697-698. Do not write VRAM, except for a compressible kind: the
+        // physical CE memset of a free does not clear the compression bit cache.
+        let compressible = memory::is_turing_compressible_kind(pte_kind);
+        let scrub_res = if skip_vram_scrub && !compressible {
+            Ok(())
         } else {
             let engine = &mut *self.engine;
             let channels = &self.classes.channels;
@@ -15524,8 +15516,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
             // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`, stock divergence SD-109),
             // fall back to the matching uncompressed Turing+ kind, clear the granted compression
-            // and ZBC flags in `reply`, and scrub with the uncompressed kind.
-            // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
+            // and ZBC flags in `reply`, and scrub with the uncompressed kind unless the frames
+            // are clean. `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
             if scrub_res == Err(status::NOT_SUPPORTED)
                 && matches!(
                     clean_grant_compr(pte_kind, compr_req),
@@ -15533,9 +15525,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
             {
                 pte_kind = downgrade_compressible(&mut reply);
-                scrub_res = channel::zero_granted_video(
-                    memory, engine, channels, gpu_id, &granted, pte_kind,
-                );
+                scrub_res = if skip_vram_scrub {
+                    Ok(())
+                } else {
+                    channel::zero_granted_video(
+                        memory, engine, channels, gpu_id, &granted, pte_kind,
+                    )
+                };
             }
             scrub_res
         };
