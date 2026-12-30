@@ -1176,7 +1176,10 @@ Existing entries keep their original numbers.
   The bridge for the stock `nvidia-uvm.ko` answers `nvUvmInterfaceGetExternalAllocPhysAddrs` for such memory the
   same way: its caller makes pages of BAR1 for another device from the addresses (`get_gpu_pfns`,
   `uvm_va_range_device_p2p.c`). `NV_ESC_EXPORT_TO_DMABUF_FD` of such memory answers 0x56 too: an importing device
-  and a CPU mapping of the dma-buf reach it through BAR1 (SD-34).
+  and a CPU mapping of the dma-buf reach it through BAR1 (SD-34). The modeset module gets no BAR1 address for
+  such memory that a program handed to it, so the buffer has no CPU mapping there; it can still be scanned out,
+  as in stock, where the program decompresses the surface first (`nvkms-kapi.c`, the comment on compression and
+  scanout in `nvKmsKapiAllocateVideoMemory`).
 - **Why:** the BAR1 windows of this driver are written with 4 KiB entries of an uncompressed kind, and a
   compressible entry of MMU version 2 is a page of 64 KiB or more with a comptagline (`dmaUpdateVASpace_GM107`).
   Through such a window the CPU would read the bytes as the GPU stored them, and a write would not update the
@@ -1187,7 +1190,8 @@ Existing entries keep their original numbers.
   `COMPR_NONE`.
 - **Code:** `src/nvidia/src/rmapi/node.rs` (`ControlNode::map_memory`, comment `stock divergence SD-1237b`),
   `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_phys_addrs`),
-  `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`).
+  `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`, `query_modeset_rm_mem`,
+  `modeset_range_compressible`).
 - **Status:** open.
 
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address

@@ -5430,6 +5430,43 @@ impl<A: RmAlloc> Table<A> {
         self.objects.len() + self.export_pins.len() + self.cpu_map_pins.len()
     }
 
+    /// The backings of the objects, the export pins and the CPU map pins, each with its GPU. A pin can hold frames
+    /// after their handle went.
+    fn held_backings(&self) -> impl Iterator<Item = (u32, Backing)> + '_ {
+        let objects = self.objects.iter().flatten().map(|o| (o.gpu, o.backing));
+        let exports = self.export_pins.iter().flatten().copied();
+        let maps = self.cpu_map_pins.iter().flatten();
+        objects
+            .chain(exports)
+            .chain(maps.map(|&(_, pin_gpu, backing)| (pin_gpu, backing)))
+    }
+
+    /// Whether used video memory of `gpu` with a PTE kind that `kind` names has a byte in `range`. It allocates
+    /// nothing. A broken scatter chain counts as found.
+    pub fn video_of_kind_in(&self, gpu: u32, range: Extent, kind: impl Fn(u8) -> bool) -> bool {
+        self.held_backings().any(|(owner, backing)| {
+            let Backing::Video {
+                offset,
+                bytes: bytes @ 1..,
+                pte_kind,
+                scatter_id,
+                ..
+            } = backing
+            else {
+                return false;
+            };
+            if owner != gpu || !kind(pte_kind) {
+                return false;
+            }
+            let mut found = false;
+            let walked = self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+                found |= piece.base <= range.last && range.base <= piece.last;
+                Ok(())
+            });
+            found || walked.is_err()
+        })
+    }
+
     /// Passes the used video memory of `gpu` to `visit`: what [`Self::collect_video_extents`] finds for objects and
     /// pins, and the pinned spans, whose frames a BAR1 translation still reaches. Not the retired pages: nobody gets
     /// them, and a copy of a bad page can fault. In no order, and it can overlap, but the memory that
@@ -5443,13 +5480,7 @@ impl<A: RmAlloc> Table<A> {
         seen: &mut BackingSet<'_>,
         visit: &mut dyn FnMut(Extent) -> bool,
     ) -> bool {
-        let objects = self.objects.iter().flatten().map(|o| (o.gpu, o.backing));
-        let exports = self.export_pins.iter().flatten().copied();
-        let maps = self.cpu_map_pins.iter().flatten();
-        for (owner, backing) in objects
-            .chain(exports)
-            .chain(maps.map(|&(_, pin_gpu, backing)| (pin_gpu, backing)))
-        {
+        for (owner, backing) in self.held_backings() {
             let Backing::Video {
                 offset,
                 bytes: bytes @ 1..,
@@ -12324,6 +12355,54 @@ pub(super) mod tests {
         let host = System::gtt(victim.size).backing(0x77, 0, true);
         table.retarget_mapped(victim, host, &pins).unwrap();
         assert_eq!(bytes(&mut table, 0), a.size + b.size - victim.size);
+    }
+
+    /// A range holds compressible memory while an object or a pin of that GPU with such a kind has a byte in it.
+    #[test]
+    fn a_range_with_compressible_memory_is_found_by_its_kind() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        let compressible = |table: &Table, gpu, base, last| {
+            table.video_of_kind_in(gpu, Extent { base, last }, is_turing_compressible_kind)
+        };
+        assert!(
+            !compressible(&table, 7, 0, u64::MAX),
+            "both objects have kind 0"
+        );
+        let object = table.find_mut(a.client, a.handle).unwrap();
+        let Backing::Video { pte_kind, .. } = &mut object.backing else {
+            panic!("not video memory");
+        };
+        *pte_kind = 0x08;
+        let held = object.backing;
+        // `a` is [0x4000, 0x8000), `b` after it
+        for (base, last, found) in [
+            (0x4000, 0x7fff, true),
+            (0, 0x4000, true),
+            (0x7fff, 0xffff, true),
+            (0, 0x3fff, false),
+            (0x8000, 0xbfff, false),
+        ] {
+            assert_eq!(
+                compressible(&table, 7, base, last),
+                found,
+                "{base:#x} {last:#x}"
+            );
+        }
+        assert!(!compressible(&table, 8, 0x4000, 0x7fff), "another GPU");
+        assert!(table.video_of_kind_in(
+            7,
+            Extent {
+                base: 0x8000,
+                last: 0xbfff
+            },
+            |kind| kind == 0
+        ));
+        // an export keeps the frames after the handle went
+        assert!(table.pin_export(7, held));
+        table.remove(a.client, a.handle).unwrap();
+        assert!(compressible(&table, 7, 0x4000, 0x7fff));
+        table.remove(b.client, b.handle).unwrap();
+        assert!(!compressible(&table, 7, 0x8000, 0xbfff));
     }
 
     #[test]
