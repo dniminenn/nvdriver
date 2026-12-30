@@ -1350,7 +1350,11 @@ pub fn xal_fb_flush_wait(
             return true;
         }
         if now_ns() > end {
-            return xal_uflush_completed(start_token, read_completed());
+            let raw = read_completed();
+            if raw == u32::MAX || is_legacy_flush_pri_error(raw) {
+                return false;
+            }
+            return xal_uflush_completed(start_token, raw);
         }
         pause();
     }
@@ -1409,6 +1413,21 @@ impl Bar1Invalidate {
         }
     }
 
+    /// The instance-block check that must pass before the root moves: its register value on Turing and GA10x,
+    /// `None` otherwise. Writes nothing.
+    fn preflight(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        fb_len: u64,
+    ) -> core::result::Result<Option<u32>, i32> {
+        if matches!(self, Self::Turing | Self::Ampere) {
+            Ok(Some(check_bar1_block(io, root, fb_len)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn update_bar1_root(
         self,
         io: &mut impl Bar1RootIo,
@@ -1418,11 +1437,18 @@ impl Bar1Invalidate {
     ) -> Bar1Result {
         // The instance block is checked before the root moves, so a block that cannot take this root
         // leaves the installed root as it was, and a pending bind is not overwritten.
-        let block = if matches!(self, Self::Turing | Self::Ampere) {
-            Some(check_bar1_block(io, root, fb_len)?)
-        } else {
-            None
-        };
+        let block = self.preflight(io, root, fb_len)?;
+        self.write_root_and_bind(io, root, entry, block)
+    }
+
+    /// Writes `entry` as the root, then rebinds the instance block when `block` holds its value, and invalidates.
+    fn write_root_and_bind(
+        self,
+        io: &mut impl Bar1RootIo,
+        root: u64,
+        entry: u64,
+        block: Option<u32>,
+    ) -> Bar1Result {
         io.write_root(root, entry);
         // Drain PRAMIN writes and flush FB/L2 before rebinding or invalidating.
         if self == Self::AllPdbs {
@@ -1450,8 +1476,17 @@ impl Bar1Invalidate {
         verify: impl FnOnce(&mut I) -> Bar1Result,
         on_failure: impl FnOnce(&I),
     ) -> core::result::Result<(), (i32, Bar1Result)> {
+        // A refusal before the root moves wrote nothing, so the installed root is still `old`: there is no
+        // rollback to make, and the caller may free the unpublished tables.
+        let block = match self.preflight(io, root, fb_len) {
+            Ok(block) => block,
+            Err(e) => {
+                on_failure(io);
+                return Err((e, Ok(())));
+            }
+        };
         if let Err(e) = self
-            .update_bar1_root(io, root, new, fb_len)
+            .write_root_and_bind(io, root, new, block)
             .and_then(|()| verify(io))
         {
             on_failure(io);
@@ -5030,8 +5065,6 @@ mod tests {
         assert!(!xal_fb_flush_wait(500, || u32::MAX, || 0, || {}));
         // A PRI error word has bit 31 set and a token far from the start: not a completed flush.
         assert!(!xal_fb_flush_wait(500, || 0xbadf_1100, || 0, || {}));
-        // A PRI error word has bit 31 set and a token far from the start: not a completed flush.
-        assert!(!xal_fb_flush_wait(500, || 0xbadf_1100, || 0, || {}));
         let mut step = 0u32;
         let ok = xal_fb_flush_wait(
             500,
@@ -5048,6 +5081,31 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn xal_flush_wait_rejects_a_pri_word_on_the_final_read() {
+        // Busy through the fast reads and the first poll after them, then a PRI error word on the read after the
+        // deadline: that word never completes the flush.
+        let (mut reads, mut clock) = (0u32, 0u64);
+        let ok = xal_fb_flush_wait(
+            500,
+            || {
+                reads += 1;
+                if reads <= FB_FLUSH_FAST_READS + 1 {
+                    XAL_UFLUSH_STATUS_BUSY | 495
+                } else {
+                    0xbadf_1100
+                }
+            },
+            || {
+                clock += 1;
+                if clock == 1 { 0 } else { u64::MAX / 2 }
+            },
+            || {},
+        );
+        assert!(!ok);
+        assert_eq!(reads, FB_FLUSH_FAST_READS + 2);
     }
 
     #[test]
