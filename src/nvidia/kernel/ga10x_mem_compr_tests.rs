@@ -254,8 +254,8 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
             .unwrap();
         let pd0 = mem.find_pd0(root, VA).unwrap();
         let leaf = mem.rd64(pd0);
-        // a range that ends inside a 64 KiB page of the 2 MiB leaf would need 4 KiB compressible entries
-        for (va, pages) in [(VA, 8), (VA + 0x1_0000, 24)] {
+        // a range that begins or ends inside a 64 KiB page of the 2 MiB leaf would need 4 KiB compressible entries
+        for (va, pages) in [(VA, 8), (VA + 0x8000, 8), (VA + 0x1_0000, 24)] {
             assert_eq!(mem.unmap4k_range_opt(root, va, pages, false), Err(EINVAL));
             assert_eq!(mem.rd64(pd0), leaf, "{va:#x} {pages}");
             assert_eq!(mem.rd64(pd0 + 8), 0, "no 4 KiB table");
@@ -322,6 +322,27 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
         assert_eq!(mem.unmap4k_range_opt(root, va, 512, false), Ok(()));
         assert_eq!(mem.leaf_kind(root, va), None);
 
+        // a refused end leaves the whole leaves before it mapped, and a refused start those after it
+        let va = VA + 0x60_0000;
+        mem.map4k_range_vram_flags_tracked(root, va, PA, 1024, 0x09, false, false)
+            .unwrap();
+        let leaves = (mem.rd64(pd0 + 48), mem.rd64(pd0 + 64));
+        for (start, pages) in [(va, 512 + 8), (va + 0x8000, 1024 - 8)] {
+            assert_eq!(
+                mem.unmap4k_range_opt(root, start, pages, false),
+                Err(EINVAL)
+            );
+            assert_eq!((mem.rd64(pd0 + 48), mem.rd64(pd0 + 64)), leaves);
+            assert_eq!(
+                (mem.rd64(pd0 + 56), mem.rd64(pd0 + 72)),
+                (0, 0),
+                "no 4 KiB table"
+            );
+        }
+        assert_eq!(mem.unmap4k_range_opt(root, va, 1024, false), Ok(()));
+        assert_eq!(mem.leaf_kind(root, va), None);
+        assert_eq!(mem.leaf_kind(root, va + 0x20_0000), None);
+
         // 64 KiB entries unmap one by one
         mem.map4k_range_vram_flags_tracked(root, VA, PA, 32, 0x08, false, false)
             .unwrap();
@@ -333,12 +354,18 @@ fn unmap_clears_whole_pages_and_refuses_to_split_a_compressible_leaf() {
             second,
             compr_pte::vram_pte(PA + 0x1_0000, 0x08, false, false)
         );
-        // half of a 64 KiB entry cannot be unmapped
-        assert_eq!(
-            mem.unmap4k_range_opt(root, VA + 0x1_0000, 8, false),
-            Err(EINVAL)
-        );
-        assert_eq!(mem.rd64(big + 8), second);
+        // half of a 64 KiB entry cannot be unmapped, and no 4 KiB table is made for it
+        for va in [VA + 0x1_0000, VA + 0x1_8000] {
+            assert_eq!(mem.unmap4k_range_opt(root, va, 8, false), Err(EINVAL));
+            assert_eq!(mem.rd64(big + 8), second);
+            assert_eq!(mem.rd64(pd0 + 8), 0, "no 4 KiB table");
+        }
+        // nor can a range that ends in the middle of one: the entry before it stays
+        mem.map4k_range_vram_flags_tracked(root, VA, PA, 16, 0x08, false, false)
+            .unwrap();
+        let first = mem.rd64(big);
+        assert_eq!(mem.unmap4k_range_opt(root, VA, 16 + 8, false), Err(EINVAL));
+        assert_eq!((mem.rd64(big), mem.rd64(big + 8)), (first, second));
     });
 }
 

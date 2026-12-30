@@ -3897,6 +3897,8 @@ impl Ga10xMem {
             let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let at = big_pt + (pt_idx >> 4) * 8;
             let value = self.rd64(at);
+            // before the 4 KiB table is made
+            Self::refuse_4k_split(value)?;
             big = Some((at, value));
             cut = (value & 1) != 0 || (value == SPARSE_PTE && !keep_sparse);
         }
@@ -3912,13 +3914,37 @@ impl Ga10xMem {
         Ok((None, Some(EndSlotWords { entry, low, big })))
     }
 
+    /// `EINVAL` when `va`, the start of an MMU v2 range to unmap that is not 64 KiB aligned, is inside a page of a
+    /// compressible kind: such a page has no 4 KiB entries (`dmaUpdateVASpace_GM107`). `seen`: as for
+    /// [`Self::unmap4k_range_seen`].
+    #[inline(never)]
+    fn refuse_compressible_cut(&self, root: u64, va: u64, seen: Option<(u64, u64, u64)>) -> Result<(), i32> {
+        let Some(pd0) = self.find_pd0(root, va) else {
+            return Ok(());
+        };
+        let entry = pd0 + ((va >> 21) & 0xff) * 16;
+        let low = match seen {
+            Some((at, low, _)) if at == entry => low,
+            _ => self.rd64(entry),
+        };
+        if (low & 1) != 0 {
+            return Self::refuse_4k_split(low);
+        }
+        if (low >> 1) & 3 != 0 {
+            let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            return Self::refuse_4k_split(self.rd64(big_pt + ((va >> 16) & 0x1f) * 8));
+        }
+        Ok(())
+    }
+
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
     /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
     /// Propagates demotion allocation errors on partial unmaps while keeping whole-leaf clears
     /// allocation-free. After such an error the whole range is still mapped: only the pages the range's ends cut
     /// through need a table, the end's is made first and the start's before the first clear. `EINVAL`, with nothing
-    /// changed, for a range whose end is not a 64-bit address.
+    /// changed, for a range whose end is not a 64-bit address, and for one that begins or ends inside a 64 KiB page of
+    /// a compressible kind.
     #[inline(never)]
     pub fn unmap4k_range_opt(
         &mut self,
@@ -3960,6 +3986,12 @@ impl Ga10xMem {
             let mut v3t = V3RootTables { mem: self, root };
             return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
                 .map_err(|_| ENOMEM);
+        }
+        // Before anything is written. The end of the range is looked at by `split_unmap_end`, from what it reads
+        // anyway. Only a memory system with comptaglines has pages of a compressible kind, so the others do not pay
+        // for the reads of the start (#2506).
+        if self.comptag_mode != 0 && va & 0xffff != 0 {
+            self.refuse_compressible_cut(root, va, seen)?;
         }
         let (cut_at, end_words) = self.split_unmap_end(root, end, restore_sparse, seen)?;
         // a caller that has read a slot ([`Self::unsparsify_range`]) has judged it for the L2 too

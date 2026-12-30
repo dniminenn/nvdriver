@@ -8564,12 +8564,13 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     {
         return Some(ST_INVALID_ARGUMENT);
     }
-    if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
+    if let Err(e) = unmap_dma_ga10x_no_flush(g, &unmap) {
         let flush_ok = g.flush_pt_writes().is_ok();
         let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
         // tables the unmap detached are reused only once the GPU's TLB has dropped them
         g.settle_unmaps(unmap.root, flush_ok && tlb_ok);
-        return Some(ST_NO_MEMORY);
+        // `EINVAL`: a range the page tables refuse, such as one that ends inside a 64 KiB page of a compressible kind
+        return Some(if e == crate::ga10x_gsp::EINVAL { ST_INVALID_ARGUMENT } else { ST_NO_MEMORY });
     }
     if let Err(st) = sync_dma_vas(g, unmap.root) {
         return Some(st);
