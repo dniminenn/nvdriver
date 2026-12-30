@@ -1416,6 +1416,13 @@ impl Bar1Invalidate {
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
+        // The instance block is checked before the root moves, so a block that cannot take this root
+        // leaves the installed root as it was, and a pending bind is not overwritten.
+        let block = if matches!(self, Self::Turing | Self::Ampere) {
+            Some(check_bar1_block(io, root, fb_len)?)
+        } else {
+            None
+        };
         io.write_root(root, entry);
         // Drain PRAMIN writes and flush FB/L2 before rebinding or invalidating.
         if self == Self::AllPdbs {
@@ -1424,8 +1431,8 @@ impl Bar1Invalidate {
             return Err(EIO);
         }
         io.flush_fb()?;
-        if matches!(self, Self::Turing | Self::Ampere) {
-            rebind_bar1(io, root, fb_len)?;
+        if let Some(value) = block {
+            bind_bar1(io, value)?;
         }
         self.issue(io, root)
     }
@@ -1534,8 +1541,9 @@ pub struct Bar1FailureDiag {
 const EIO: i32 = -5;
 const ETIMEDOUT: i32 = -110;
 
-/// Re-fetch the enabled video-memory instance block, which must name this PDB.
-fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
+/// Re-fetch the enabled video-memory instance block, which must name this PDB, and wait for a pending bind.
+/// Returns the block's register value for [`bind_bar1`].
+fn check_bar1_block(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> core::result::Result<u32, i32> {
     let value = io.read_reg(VF_BAR1_BLOCK);
     let block = u64::from(value & 0x0fff_ffff) << 12;
     if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
@@ -1548,6 +1556,11 @@ fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
     }
     // A prior timed-out bind may still be pending when rollback gets here.
     wait_bind_idle(io)?;
+    Ok(value)
+}
+
+/// Writes the instance block again with the value [`check_bar1_block`] read, and waits for the bind.
+fn bind_bar1(io: &impl Bar1RootIo, value: u32) -> Bar1Result {
     io.write_reg(VF_BAR1_BLOCK, value);
     io.flush_writes();
     wait_bind_idle(io)

@@ -210,15 +210,15 @@ fn ga102_bar1_root_waits_for_both_bind_bits_before_and_after_block() {
     assert_eq!(
         *io.trace.borrow(),
         [
-            WriteRoot(ROOT, NEW),
-            ReadRoot(ROOT),
-            FlushFb,
             Read(BLOCK, BIND),
             ReadFb(INSTANCE + 0x204),
             ReadFb(INSTANCE + 0x200),
             Read(STATUS, 1),
             Read(STATUS, 2),
             Read(STATUS, 4),
+            WriteRoot(ROOT, NEW),
+            ReadRoot(ROOT),
+            FlushFb,
             Write(BLOCK, BIND),
             Flush,
             Read(STATUS, 3),
@@ -246,7 +246,10 @@ fn ga102_bar1_rejects_bad_block_and_both_pdb_word_mismatches() {
         io.block = block;
         io.pdb = pdb;
         assert_eq!(ga102().update_bar1_root(&mut io, ROOT, NEW, len), Err(-5));
-        assert_eq!(io.trace.borrow().len(), 4 + fb_reads);
+        // checked before the root is written: only the block and its PDB words are read
+        assert_eq!(io.trace.borrow().len(), 1 + fb_reads);
+        assert!(!io.trace.borrow().iter().any(|op| matches!(op, WriteRoot(..))));
+        assert_eq!(io.root.get(), OLD);
         assert!(rebind_and_invalidate_writes(&io).is_empty());
     }
 }
@@ -261,13 +264,13 @@ fn turing_bar1_root_flushes_rebinds_and_invalidates() {
     assert_eq!(
         *io.trace.borrow(),
         [
-            WriteRoot(ROOT, NEW),
-            ReadRoot(ROOT),
-            FlushFb,
             Read(BLOCK, BIND),
             ReadFb(INSTANCE + 0x204),
             ReadFb(INSTANCE + 0x200),
             Read(STATUS, 0),
+            WriteRoot(ROOT, NEW),
+            ReadRoot(ROOT),
+            FlushFb,
             Write(BLOCK, BIND),
             Flush,
             Read(STATUS, 0),
@@ -291,13 +294,13 @@ fn turing_bar1_restore_root_writes_old_and_invalidates() {
     assert_eq!(
         *io.trace.borrow(),
         [
-            WriteRoot(ROOT, OLD),
-            ReadRoot(ROOT),
-            FlushFb,
             Read(BLOCK, BIND),
             ReadFb(INSTANCE + 0x204),
             ReadFb(INSTANCE + 0x200),
             Read(STATUS, 0),
+            WriteRoot(ROOT, OLD),
+            ReadRoot(ROOT),
+            FlushFb,
             Write(BLOCK, BIND),
             Flush,
             Read(STATUS, 0),
@@ -316,13 +319,14 @@ fn ga102_bar1_restore_root_fails_on_rebind_pdb_mismatch() {
     let mut io = Mock::new(&[]);
     io.root.set(NEW);
     io.pdb = ROOT ^ (1 << 32);
-    // The restored root is written, but the instance block no longer names this PDB: the
-    // restore must report failure instead of pretending the root is back in service.
+    // The instance block no longer names this PDB: the restore must report failure, and it writes
+    // nothing, so the installed root stays as it was.
     assert_eq!(
         ga102().restore_bar1_root(&mut io, ROOT, OLD, FB_LEN),
         Err(-5)
     );
-    assert_eq!(io.root.get(), OLD);
+    assert_eq!(io.root.get(), NEW);
+    assert!(!io.trace.borrow().iter().any(|op| matches!(op, WriteRoot(..))));
 }
 
 #[test]
@@ -586,7 +590,8 @@ fn ga102_bar1_root_bind_timeout_does_not_overwrite_pending_bind_on_rollback() {
         Err((-110, Err(-110)))
     );
     assert_eq!(failed_root, Some(NEW));
-    assert_eq!(io.root.get(), OLD);
+    // the rollback waits for the pending bind before it writes, so the root stays as installed
+    assert_eq!(io.root.get(), NEW);
     assert_eq!(rebind_and_invalidate_writes(&io), [(BLOCK, BIND)]);
 }
 
