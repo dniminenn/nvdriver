@@ -5,13 +5,15 @@
 #
 # pre  (default): safe to touch the GPU/module? No GPU node is opened.
 # post: the freshly loaded module answers (opens a node, so it runs under a timeout).
-# Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
+# Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage,
+# 4 = post probe failed because /dev/nvidiactl or /dev/nvidia0 is missing (not a wedge;
+# create the nodes and rerun). 3 is skipped: tools/dev_reload.sh uses it for udev settling.
 set -u
 if [ "$#" -gt 1 ]; then
     echo "usage: $0 [pre|post]" >&2
     exit 2
 fi
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
 case "$MODE" in pre|post) ;; *) echo "usage: $0 [pre|post]" >&2; exit 2 ;; esac
 BAD=0
@@ -46,7 +48,8 @@ fi
 
 sudo -n true 2>/dev/null || fail "passwordless sudo is not available"
 
-if [ -f "$ROOT/tools/dev_mode.sh" ] && ! sh "$ROOT/tools/dev_mode.sh" status 2>/dev/null | grep -q ': on'; then
+dev_mode_on() { sh "$ROOT/tools/dev_mode.sh" status 2>/dev/null | grep -q ': on'; }
+if [ -f "$ROOT/tools/dev_mode.sh" ] && ! dev_mode_on; then
     warn "dev mode is off: desktop processes can pin the module (sh tools/dev_mode.sh on)"
 fi
 
@@ -59,7 +62,27 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     # The sampled probe is the only step that opens a node; a timeout is a stop signal.
     SMI=$(mktemp) || exit 1
     trap 'rm -f "$SMI"' EXIT
-    if ! timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1; then
+    timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1
+    SMI_RC=$?
+    # NVML as root gives the UVM node mode 0666 (docs/INSTALL.md); dev mode wants it root-only.
+    if [ -e /dev/nvidia-rs-uvm ] && dev_mode_on; then
+        sudo -n chmod 0600 /dev/nvidia-rs-uvm || warn "cannot make /dev/nvidia-rs-uvm root-only again"
+    fi
+    if [ "$SMI_RC" -ne 0 ]; then
+        MISSING=
+        for n in /dev/nvidiactl /dev/nvidia0; do
+            [ -c "$n" ] || MISSING="$MISSING $n"
+        done
+        # A quick failure with no node to open is a setup problem, not a wedge (124/137 = timed out).
+        if [ -n "$MISSING" ] && [ "$SMI_RC" -ne 124 ] && [ "$SMI_RC" -ne 137 ]; then
+            echo "FAIL: nvidia-smi -L failed because device nodes are missing:$MISSING"
+            echo "  This is not a GSP-RM wedge; rerunning 'sh tools/dev_health.sh post' is safe once the nodes exist."
+            echo "  Create them now: sudo bash tools/bind_dev_nodes.sh --bind"
+            echo "  Persistent setup: ./install.sh installs /etc/udev/rules.d/70-nvdriver.rules, the"
+            echo "  char-major-195 alias in /etc/modprobe.d/nvdriver.conf and nvdriver-devnodes.service."
+            cat "$SMI"
+            exit 4
+        fi
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
         cat "$SMI"
     else

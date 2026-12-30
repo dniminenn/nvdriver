@@ -130,6 +130,9 @@ pub const ATTRIBUTES_SIZE: usize = 0x24;
 /// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` (bit 0, 615.71.09 `uvm_types.h:66`): the VA space's pageable memory is
+/// accessed in place and never migrated (`uvm_va_space_init_pageable_migrations_enabled`, `uvm_va_space.c:205-217`).
+pub const INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS: u64 = 1;
 /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
 /// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
 pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
@@ -294,8 +297,11 @@ pub const ROUTES: [Route; 45] = [
     route(0x4f, "UVM_CLEAR_ALL_ACCESS_COUNTERS", 0x4, 0x0, true, false),
 ];
 
-/// Extended UVM ioctls (MPS, GPU UUID table, UVM_TOOLS, and legacy region/session/test ioctls)
-/// verified against stock 580.178.04 `uvm_ioctl.h`.
+/// The other commands of stock 580.178.04 `uvm_ioctl.h` (MPS, GPU UUID table, UVM_TOOLS, and legacy
+/// region/session/test ioctls), with their header sizes. `uvm_ioctl` in `uvm.c` routes none of them on
+/// `/dev/nvidia-uvm`; only [`TOOLS_NODE_COMMANDS`] are dispatched under the 580 interface (see [`route_in`]).
+/// The table stays complete because `tools/driver_profile.py` and `tools/diff_uvm_ioctls.py` read it as
+/// the 580 header inventory.
 pub const EXT_ROUTES: [Route; 28] = [
     route(0x01, "UVM_RESERVE_VA", 0x18, 0x10, true, false),
     route(0x02, "UVM_RELEASE_VA", 0x18, 0x10, true, false),
@@ -362,6 +368,12 @@ pub const EXT_ROUTES: [Route; 28] = [
     route(0x7ff, "UVM_IS_8_SUPPORTED", 0x08, 0x04, true, false),
 ];
 
+/// The commands stock serves on `/dev/nvidia-uvm-tools` (`uvm_tools.c` `uvm_tools_unlocked_ioctl`:
+/// INIT_EVENT_TRACKER(_V2), SET_NOTIFICATION_THRESHOLD, EVENT_QUEUE_ENABLE/DISABLE_EVENTS,
+/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file
+/// (stock divergence SD-252).
+pub const TOOLS_NODE_COMMANDS: [u32; 7] = [0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x4c];
+
 pub fn route_of(command: u32) -> Option<&'static Route> {
     ROUTES
         .iter()
@@ -369,10 +381,21 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .find(|route| route.command == command)
 }
 
+/// The route 580.178.04 dispatches `command` with: one of the 45 `uvm_ioctl` routes of `uvm.c`, or a
+/// tools-node command. Every other number, the legacy ones of [`EXT_ROUTES`] included, falls through
+/// to `uvm_test_ioctl`, which returns `-ENOSYS` without reading the block while the module parameter
+/// `uvm_enable_builtin_tests` is 0 (`uvm_test.c`).
+pub fn route_580(command: u32) -> Option<&'static Route> {
+    route_of(command).filter(|route| {
+        ROUTES.iter().any(|r| r.command == route.command)
+            || TOOLS_NODE_COMMANDS.contains(&route.command)
+    })
+}
+
 /// The route of `command` under the active RM API (see `rmapi::abi`).
 pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
     match abi {
-        crate::rmapi::abi::Abi::R580 => route_of(command),
+        crate::rmapi::abi::Abi::R580 => route_580(command),
         // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
         // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
         crate::rmapi::abi::Abi::Gmc => {
@@ -413,6 +436,24 @@ pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Rout
     route_in(abi, command)
 }
 
+/// The commands with which a program gives up what it holds: mappings, channels, GPUs, range groups. They go on
+/// while the file still owes a PTE removal or a GPU TLB invalidate; everything else, a new command too, is refused
+/// as stock does after a fatal error (stock divergence SD-92). Commands that map, that give an address or page a
+/// new meaning or that tell the program its memory is ready must stay out of this list.
+pub fn is_teardown(command: u32) -> bool {
+    matches!(
+        command,
+        UVM_FREE
+            | UVM_UNMAP_EXTERNAL
+            | UVM_UNREGISTER_CHANNEL
+            | UVM_UNREGISTER_GPU_VASPACE
+            | UVM_UNREGISTER_GPU
+            | UVM_DISABLE_PEER_ACCESS
+            | UVM_DESTROY_RANGE_GROUP
+            | UVM_CLEAN_UP_ZOMBIE_RESOURCES
+    )
+}
+
 /// Linux error numbers the module returns from the system call itself.
 pub mod errno {
     pub const ENOSYS: i32 = 38;
@@ -422,19 +463,19 @@ pub mod errno {
 }
 
 pub fn get32(block: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(block, offset)
 }
 
 pub fn get64(block: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(block, offset)
 }
 
 pub fn put32(block: &mut [u8], offset: usize, value: u32) {
-    block[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(block, offset, value);
 }
 
 pub fn put64(block: &mut [u8], offset: usize, value: u64) {
-    block[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(block, offset, value);
 }
 
 pub fn uuid(block: &[u8], offset: usize) -> [u8; 16] {
@@ -500,5 +541,55 @@ mod tests {
             let r = route_of(cmd).expect("main-device tools route must exist");
             assert!(r.needs_va_space, "{} must require UVM_INITIALIZE", r.name);
         }
+    }
+
+    #[test]
+    fn the_580_dispatcher_routes_what_uvm_c_routes() {
+        // uvm.c uvm_ioctl: the 45 UVM_ROUTE_CMD_* entries; the tools node's commands are served on this file.
+        for route in ROUTES.iter() {
+            assert_eq!(route_580(route.command), Some(route), "{}", route.name);
+        }
+        for command in TOOLS_NODE_COMMANDS {
+            assert!(route_580(command).is_some(), "{command:#x}");
+        }
+        // Everything else in uvm_ioctl.h reaches uvm_test_ioctl -> -ENOSYS (no builtin tests).
+        let legacy: [u32; 21] = [
+            UVM_RESERVE_VA,
+            UVM_RELEASE_VA,
+            UVM_REGION_COMMIT,
+            UVM_REGION_DECOMMIT,
+            UVM_REGION_SET_STREAM,
+            UVM_SET_STREAM_RUNNING,
+            UVM_SET_STREAM_STOPPED,
+            UVM_RUN_TEST,
+            UVM_ADD_SESSION,
+            UVM_REMOVE_SESSION,
+            UVM_ENABLE_COUNTERS,
+            UVM_MAP_COUNTER,
+            UVM_CREATE_EVENT_QUEUE,
+            UVM_REMOVE_EVENT_QUEUE,
+            UVM_MAP_EVENT_QUEUE,
+            UVM_EVENT_CTRL,
+            UVM_REGISTER_MPS_SERVER,
+            UVM_REGISTER_MPS_CLIENT,
+            UVM_GET_GPU_UUID_TABLE,
+            UVM_MEM_MAP,
+            UVM_IS_8_SUPPORTED,
+        ];
+        for command in legacy {
+            assert!(
+                route_of(command).is_some(),
+                "{command:#x} stays in the header inventory"
+            );
+            assert_eq!(route_580(command), None, "{command:#x}");
+        }
+        assert_eq!(
+            ROUTES.len() + TOOLS_NODE_COMMANDS.len() + legacy.len(),
+            ROUTES.len() + EXT_ROUTES.len()
+        );
+        assert_eq!(
+            route_in(crate::rmapi::abi::Abi::R580, UVM_IS_8_SUPPORTED),
+            None
+        );
     }
 }

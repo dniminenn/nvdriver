@@ -1,21 +1,218 @@
 #!/usr/bin/env python3
 """Compare the selected NVIDIA open-module headers with nvdriver's 620 constants."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+TERM_GRACE = 2.0
+
+
+def _wait_leader_unreaped(pid: int, grace: float) -> bool:
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _collect_unreaped(
+    proc: subprocess.Popen[bytes], cmd: list[str], timeout: float
+) -> tuple[str, str]:
+    """Read stdout/stderr and wait for leader exit without reaping the leader PID."""
+    deadline = time.monotonic() + timeout
+    chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
+    with selectors.DefaultSelector() as sel:
+        if proc.stdout is not None:
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            events = sel.select(timeout=remaining)
+            if not events:
+                break
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                else:
+                    chunks[key.data].append(data)
+
+        pending = bool(sel.get_map())
+
+    remaining = max(0.0, deadline - time.monotonic())
+    if pending or not _wait_leader_unreaped(proc.pid, remaining):
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(chunks["stdout"]),
+            stderr=b"".join(chunks["stderr"]),
+        )
+    stdout = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stdout"]))).read()
+    stderr = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stderr"]))).read()
+    return stdout, stderr
+
+
+def _run_isolated(
+    cmd: list[str], *, timeout: float, grace: float = TERM_GRACE, capture_stderr: bool = True
+) -> subprocess.CompletedProcess[str]:
+    cancelled_signal: int | None = None
+    collecting = False
+
+    def raise_cancelled(signum: int) -> None:
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    def terminate(signum, frame):
+        nonlocal cancelled_signal
+        if cancelled_signal is None:
+            cancelled_signal = signum
+        if collecting:
+            raise_cancelled(signum)
+
+    previous_handlers: list[tuple[int, object]] = []
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous_handlers.append((signum, signal.signal(signum, terminate)))
+        if cancelled_signal is not None:
+            raise_cancelled(cancelled_signal)
+        # Defer cancellation during spawn until we own the process group.
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            start_new_session=True,
+        )
+        try:
+            collecting = True
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
+            stdout, stderr = _collect_unreaped(proc, cmd, timeout)
+            collecting = False
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
+        except BaseException as exc:
+            collecting = False
+            try:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                _wait_leader_unreaped(proc.pid, grace)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if cancelled_signal is not None:
+                is_same_cancellation = (
+                    cancelled_signal == signal.SIGINT and isinstance(exc, KeyboardInterrupt)
+                ) or (
+                    cancelled_signal != signal.SIGINT
+                    and isinstance(exc, SystemExit)
+                    and exc.code == 128 + cancelled_signal
+                )
+                if not is_same_cancellation:
+                    raise_cancelled(cancelled_signal)
+            raise
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        proc.wait()
+    finally:
+        for signum, previous in reversed(previous_handlers):
+            signal.signal(signum, previous)
+    if cancelled_signal is not None:
+        raise_cancelled(cancelled_signal)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
 _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref" / "ogkm"
-# Both 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation drop)
-# and 620.73.04 (later installs, and the only one some cards have on disk). The R620 framing this
-# oracle checks is the same in both, matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
-EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04")
+# All three 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation
+# drop), 620.73.04 (later installs, and the only one some cards have on disk), and 620.85.02
+# (the newest open-kernel-module release, 2026-12-02). The R620 framing this oracle checks is the
+# same in all three: between 620.73.04 and 620.85.02 the files this probe compiles
+# (mctp_format.h, nvdm_format.h, gsp_fw_wpr_meta.h, rpc_global_enums.h, gmcapi_*.h) and the whole
+# nvidia-drm / NVKMS UAPI surface are byte-identical, and 620.70.06 == 620.73.04 was already
+# verified by this oracle. The release this driver reports to userspace is the newest one
+# (`auto_default_version_for_abi`). Each passing run overwrites
+# `reports/gsp-620-release-conformance.json` with the tag it validated, so that file is the
+# record of the most recent passing run rather than a history of every accepted release.
+# This is header and userspace parity only (not physical qualification): the GSP firmware
+# containers this driver can load have to carry a `.fwversion` in
+# `gsp_image::accepted_fw_versions(GspAbiVersion::R620)` (620.70.06, 620.73.04, or 620.85.02),
+# so an installation must keep one of those images in place.
+# Matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
+EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04", "620.85.02")
+# Where a passing run records the release it verified. Overridable per call so tests (and
+# ad-hoc runs) can keep synthetic results out of the repository record.
+CONFORMANCE_REPORT = (
+    Path(__file__).resolve().parent.parent / "reports" / "gsp-620-release-conformance.json"
+)
+
+
+def _record_mode(destination: Path) -> int | None:
+    try:
+        return destination.stat().st_mode & 0o777
+    except OSError:
+        return None
+
+
+def _publish_conformance_record(destination: Path, payload: str) -> None:
+    """Publish `payload` at `destination` without ever exposing a truncated record.
+
+    The complete payload is written to a temporary file in the destination directory and
+    then renamed into place, so a failure leaves any existing record untouched and a
+    concurrent reader sees either the old record or the new one, never a partial write.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(destination.parent), prefix=f".{destination.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        # mkstemp creates the temporary file 0600. Rename it into place with the mode the
+        # record already has (or the usual 0644 for a new one), so publishing does not take
+        # read access away from other accounts on a shared checkout. Compare against None
+        # rather than testing the value: a deliberately locked 000 record must stay locked
+        # instead of being published world-readable.
+        mode = _record_mode(destination)
+        os.chmod(tmp, 0o644 if mode is None else mode)
+        os.replace(tmp, destination)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _read_source_version(tree: str) -> str | None:
@@ -304,7 +501,7 @@ EXPECTED_RUST = {
 }
 
 
-def main() -> int:
+def main(report_path: str | os.PathLike[str] | None = None) -> int:
     root = Path(OPEN_GPU_ROOT).resolve()
     includes = (
         root / "src/nvidia/arch/nvalloc/common/inc",
@@ -367,14 +564,19 @@ def main() -> int:
             exe,
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-        except (OSError, UnicodeError) as exc:
+            res = _run_isolated(cmd, timeout=COMPILE_TIMEOUT)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot run C compiler: {exc}")
         if res.returncode != 0:
             return failed("C probe failed to compile", gcc_stderr=res.stderr)
         try:
-            c_vals = json.loads(subprocess.check_output([exe], text=True))
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            probe_res = _run_isolated([exe], timeout=PROBE_TIMEOUT, capture_stderr=False)
+            if probe_res.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    probe_res.returncode, [exe], probe_res.stdout, probe_res.stderr
+                )
+            c_vals = json.loads(probe_res.stdout)
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot read C probe result: {exc}")
         if not isinstance(c_vals, dict):
             return failed("C probe result is not a JSON object")
@@ -392,6 +594,39 @@ def main() -> int:
         "checked_fields": len(EXPECTED_RUST),
         "diffs": diffs,
     }
+    # Record which NVIDIA release the 620 constants were last verified against. The record is
+    # written before success is reported: a check whose result cannot be persisted is not a
+    # clean pass, so the write failure is reported and the exit status stays nonzero.
+    if not diffs:
+        destination = Path(report_path) if report_path is not None else CONFORMANCE_REPORT
+        payload = (
+            json.dumps(
+                {
+                    "verified_against": result["source_version"],
+                    "source_tree": result["source_tree"],
+                    "checked_fields": result["checked_fields"],
+                    "status": "passed",
+                },
+                indent=1,
+            )
+            + "\n"
+        )
+        try:
+            _publish_conformance_record(destination, payload)
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        **result,
+                        "status": "failed",
+                        "passed": False,
+                        "error": f"cannot record conformance result: {exc}",
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+
     print(json.dumps(result, indent=2))
     return 0 if not diffs else 1
 

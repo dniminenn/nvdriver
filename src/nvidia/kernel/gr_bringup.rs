@@ -44,7 +44,7 @@ use nv_rs_core::{
         memsys_zbc,
         registers::RegisterIo,
         rom::PromSelection,
-        rom_bit, rom_descriptors, RuntimeVariant,
+        rom_bit, RuntimeVariant,
     },
     mmu::{engine_discovery::EngineRecord, placement},
 };
@@ -52,6 +52,10 @@ use nv_rs_core::{
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
 }
+
+/// Only emitted for a VBIOS that extends beyond the initial PROM capture.
+const NOTE_EXTENDED_PROM_SIZE: u32 = 0x5642_0010;
+const NOTE_LAST_EXTENSION: u32 = 0x5642_0011;
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
 pub(crate) const NOTE_STAGE: u32 = 0x4752_0001;
@@ -257,17 +261,14 @@ struct Software {
 #[inline(never)]
 fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
                 .with_timeout_data(|data| data.default_us)
                 .map_err(|_| -95)?;
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
                 Software {
                     default_us,
@@ -282,10 +283,10 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                     gpu_e00: byte(0xe00),
                     gpu_90c: byte(0x90c),
                     gpu_91d: byte(0x91d),
-                    gpu_4de4: u16::from_le_bytes([image[0x4de4], image[0x4de5]]),
-                    gpu_cac: dword(0xcac).unwrap_or(0),
-                    gpu_d2c: dword(0xd2c).unwrap_or(0),
-                    gpu_d30: dword(0xd30).unwrap_or(0),
+                    gpu_4de4: nv_rs_core::le::idx::u16(image, 0x4de4),
+                    gpu_cac: nv_rs_core::le::get::u32(image, 0xcac).unwrap_or(0),
+                    gpu_d2c: nv_rs_core::le::get::u32(image, 0xd2c).unwrap_or(0),
+                    gpu_d30: nv_rs_core::le::get::u32(image, 0xd30).unwrap_or(0),
                     overrides: Err(NvStatus::NOT_SUPPORTED),
                     keys: Err(NvStatus::NOT_SUPPORTED),
                 }
@@ -411,6 +412,8 @@ impl gr_level::FuseDiagnostics for GrIo<'_> {
 
 impl gr_level::FalconIo for GrIo<'_> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -622,32 +625,26 @@ fn vbios_overrides(
     guard: &mut LockedGpuRegisters,
     notes: &Notes,
     image: &Storage,
-    bytes: usize,
 ) -> Result<Result<load::Overrides, NvStatus>, u32> {
     let (architecture, implementation) = lease.identity().map_err(|_| REFUSAL_VBIOS_IMAGE)?;
     let source = PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
         .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
-    // Exclusively owned, `bytes` long and zeroed, until the caller drops it.
-    let image =
-        unsafe { core::slice::from_raw_parts_mut(image.pointer.cast::<u8>().as_ptr(), bytes) };
-    source
-        .capture(guard, image)
-        .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
-    // Borrowed where the parser returned it: moving the list would call the
-    // compiler's copy routine.
-    let parsed = rom_descriptors::parse_owned_gv100::<MAX_IMAGES>(image);
-    let Ok(list) = &parsed else {
-        return Err(REFUSAL_VBIOS_IMAGE);
+    // SAFETY: `image` is exclusively owned by `Buffers` in `level_body` as a zeroed
+    // `GV100_VBIOS_CAPACITY`-byte allocation that outlives this call and is not aliased elsewhere.
+    let image = unsafe {
+        core::slice::from_raw_parts_mut(
+            image.pointer.cast::<u8>().as_ptr(),
+            nv_rs_core::gpu::rom::GV100_VBIOS_CAPACITY,
+        )
     };
-    let mut end = 0u32;
-    for entry in list.entries() {
-        end = end.max(entry.relative_offset.saturating_add(entry.bytes));
+    let (image, list) = source
+        .capture_gv100_vbios::<MAX_IMAGES>(guard, image)
+        .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
+    if image.len() > nv_rs_core::gpu::rom::GV100_MAX_BYTES {
+        notes.note(NOTE_EXTENDED_PROM_SIZE, image.len() as u32);
+        notes.note(NOTE_LAST_EXTENSION, list.last_extension);
     }
-    let (expansion, base) = gr_level::vbios_expansion(
-        list.entries()
-            .iter()
-            .map(|entry| (entry.relative_offset, entry.bytes, entry.code_type)),
-    );
+    let (expansion, base, end) = (list.expansion, list.base, list.end);
     notes.note(NOTE_VBIOS_BASE, base);
     notes.note(NOTE_VBIOS_EXPANSION, expansion);
     let Some(image) = image.get(..end as usize) else {
@@ -832,11 +829,15 @@ impl GrReloadState<'_> {
             return false;
         }
         let _ = RegisterIo::read32(registers, 0x200);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         if RegisterIo::write32(registers, 0x200, pmc | GR_RESET_MASK).is_err() {
             return false;
         }
         let _ = RegisterIo::read32(registers, 0x200);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = RegisterIo::write32(registers, 0x7_0000, 1);
         for _ in 0..10_000 {
@@ -959,9 +960,13 @@ pub(crate) fn run(
     {
         let _ = guard.write(PMC_ENABLE, entry & !PMC_ENABLE_GRAPHICS);
         let _ = guard.read(PMC_ENABLE);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = guard.write(PMC_ENABLE, entry | PMC_ENABLE_GRAPHICS);
         let _ = guard.read(PMC_ENABLE);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = guard.write(0x7_0000, 1);
         for _ in 0..10_000 {
@@ -1027,7 +1032,7 @@ impl Buffers {
             netlist: Storage::zeroed(NETLIST_BYTES)?,
             workspace: Storage::zeroed(core::mem::size_of::<Workspace>())
                 .filter(|storage| storage.aligned_for::<Workspace>())?,
-            image: Storage::zeroed(nv_rs_core::gpu::rom::GV100_MAX_BYTES)?,
+            image: Storage::zeroed(nv_rs_core::gpu::rom::GV100_VBIOS_CAPACITY)?,
             prepared: Storage::zeroed(core::mem::size_of::<gr_init::Prepared>())
                 .filter(|storage| storage.aligned_for::<gr_init::Prepared>())?,
             tables: Storage::zeroed(core::mem::size_of::<memsys_zbc::Tables>())
@@ -1051,9 +1056,10 @@ fn level_body(
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-12);
     };
-    // Every allocation is exclusively owned until this function returns;
-    // zeroed storage is a valid value of each type (integers and arrays of
-    // integers only).
+    // SAFETY: Each `Storage` field in `buffers` is a distinct, exclusively owned, properly
+    // aligned (verified by `Buffers::new`) zeroed allocation that lives until `level_body`
+    // returns, and all-zero bytes are a valid representation for `[u8; NETLIST_BYTES]`,
+    // `Workspace`, `gr_init::Prepared`, and `memsys_zbc::Tables` (plain integers/arrays only).
     let (netlist, workspace, prepared, tables) = unsafe {
         (
             core::slice::from_raw_parts_mut(
@@ -1073,13 +1079,7 @@ fn level_body(
         Ok(parsed) => parsed,
         Err(reason) => return refuse(notes, reason),
     };
-    let vbios = match vbios_overrides(
-        level.lease,
-        guard,
-        notes,
-        &buffers.image,
-        nv_rs_core::gpu::rom::GV100_MAX_BYTES,
-    ) {
+    let vbios = match vbios_overrides(level.lease, guard, notes, &buffers.image) {
         Ok(vbios) => vbios,
         Err(reason) => return refuse(notes, reason),
     };

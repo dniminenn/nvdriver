@@ -14,7 +14,7 @@ import re
 
 from arch_gate import from_inventory
 from capture_build_receipt import validate as validate_build
-from compare_performance_evidence import compare, verify_artifacts
+from compare_performance_evidence import STRUCTURED, compare, verify_artifacts
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
@@ -106,7 +106,9 @@ def qualify(matrix, directory):
                 reasons.append("parity/lifecycle/identity gate failed")
             comparison = compare(perf)
             verify_artifacts(perf, root)
-            contents_checked += int(perf["schema"] == 2)
+            if comparison["comparison"] == "unlocked":
+                reasons.append("unlocked comparison cannot qualify stock-matched performance")
+            contents_checked += int(perf["schema"] in STRUCTURED)
             if not comparison["passes_declared_checks"]:
                 reasons.extend(comparison["blockers"])
             environment = comparison["environment"]
@@ -139,11 +141,23 @@ def qualify(matrix, directory):
         if not reasons:
             passed_families.add(arch)
         results.append({"arch": arch, "implementation": impl, "blockers": sorted(set(reasons))})
+    declared = len(passed_families) >= 2 and all(not r["blockers"] for r in results)
+    contents = bool(rows) and contents_checked == len(rows)
+    builds = matrix["schema"] == 2 and bool(rows) and build_checked == len(rows)
+    content_blockers = []
+    if not declared:
+        content_blockers.append("declared matrix checks did not pass")
+    if not contents:
+        content_blockers.append("structured performance contents not checked for every architecture")
+    if not builds:
+        content_blockers.append("build receipts not checked for every architecture")
     return {"schema": matrix["schema"], "candidate_commit": commit, "rows": results,
-            "all_performance_capture_contents_checked": bool(rows) and contents_checked == len(rows),
-            "all_build_receipts_checked": matrix["schema"] == 2 and bool(rows) and build_checked == len(rows),
+            "all_performance_capture_contents_checked": contents,
+            "all_build_receipts_checked": builds,
             "architectures_passing": len(passed_families),
-            "passes_declared_checks": len(passed_families) >= 2 and all(not r["blockers"] for r in results),
+            "passes_declared_checks": declared,
+            "passes_content_checked_gate": not content_blockers,
+            "content_checked_gate_blockers": content_blockers,
             "scope": "Artifact integrity and caller-attested consistency only. Independent physical evidence and maintainer review remain required."}
 
 
@@ -151,13 +165,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("matrix", type=Path)
     parser.add_argument("--artifact-dir", type=Path, required=True)
+    parser.add_argument("--require-content-checked", action="store_true",
+                        help="also require verified build receipts and structured performance contents for every row")
     args = parser.parse_args()
     try:
         result = qualify(load_evidence(args.matrix.read_text()), args.artifact_dir)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
-    return 0 if result["passes_declared_checks"] else 1
+    gate = "passes_content_checked_gate" if args.require_content_checked else "passes_declared_checks"
+    return 0 if result[gate] else 1
 
 
 if __name__ == "__main__":

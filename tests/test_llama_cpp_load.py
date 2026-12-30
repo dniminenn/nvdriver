@@ -28,7 +28,7 @@ def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1,
                    ("step5.expert_used_count", 4, struct.pack("<I", active))]
     if split:
         values.extend((key, 2, struct.pack("<H", value))
-                      for key, value in zip(("split.no", "split.count"), split))
+                      for key, value in zip(("split.no", "split.count"), split, strict=True))
         if total_tensors is not None:
             values.append(("split.tensors.count", 5, struct.pack("<i", total_tensors)))
     with path.open("wb") as stream:
@@ -54,16 +54,16 @@ class ModelLoadTests(unittest.TestCase):
     def invoke(self, *args, model=None, gpu="8,12", env=None):
         return subprocess.run([sys.executable, str(TOOL), str(model or self.model), "--gpu-mib", gpu,
                                "--reserve-mib", "2", "--binary", str(self.binary), *args],
-                              capture_output=True, text=True, timeout=10, env=env)
+                              check=False, capture_output=True, text=True, timeout=10, env=env)
 
     def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
-                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True):
+                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True, needs_trace=False):
         memory = "CUDA0" if cuda else "CUDA_Host"
         self.binary.write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 if '--help' in sys.argv:
-    print('--no-warmup --perf ' + {help_flags!r})
+    print('--no-warmup --perf ' + {help_flags!r}, os.getenv('FIXTURE_EXTRA_HELP', ''))
     if 'FIXTURE_CHANGE_DURING_HELP' in os.environ:
         Path(os.environ['FIXTURE_CHANGE_DURING_HELP']).write_bytes(b'changed model')
     sys.exit(0)
@@ -104,7 +104,8 @@ if '--prompt-cache' in sys.argv:
         sys.exit(1)
 if 'FIXTURE_CHANGE_DURING_RUN' in os.environ:
     Path(os.environ['FIXTURE_CHANGE_DURING_RUN']).write_bytes(b'changed model')
-print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
+if not {needs_trace} or ('--verbosity' in sys.argv and sys.argv[sys.argv.index('--verbosity') + 1] == '4'):
+    print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
 print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
 """)
         self.binary.chmod(0o700)
@@ -208,6 +209,22 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(data["runtime_load_ms"], 42.5)
         self.assertIn("--n-cpu-moe", data["placement"]["command"])
 
+    def test_runtime_hides_model_buffers_at_default_verbosity(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbosity N --verbose", needs_trace=True)
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["cuda_model_mib"], {"CUDA0": 12.5})
+        self.assertNotIn("--verbose", data["placement"]["command"])
+
+    def test_runtime_without_verbosity_option_keeps_original_command(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbose-prompt")
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        command = json.loads(result.stdout)["placement"]["command"]
+        self.assertNotIn("--verbosity", command)
+        self.assertNotIn("--verbose", command)
+
     def test_runtime_must_support_requested_options_and_use_cuda(self):
         self.mock_runtime(help_flags="--cpu-moe", cuda=False)
         result = self.invoke("--run", "--cpu-experts", "8")
@@ -228,6 +245,7 @@ if '--help' in sys.argv:
 print('load_tensors: CUDA0 model buffer size = 8.00 MiB', file=sys.stderr)
 if '--prompt-cache' in sys.argv:
     Path(sys.argv[sys.argv.index('--prompt-cache') + 1]).write_bytes(b'partial')
+sys.stdout.write(os.environ.get('FIXTURE_STDOUT', ''))
 if os.environ.get('FIXTURE_EOS'):
     print('llama_perf_context_print: prompt eval time = 2 ms / 1 tokens (2 ms per token, 500.0 tokens per second)', file=sys.stderr)
 """)
@@ -235,13 +253,19 @@ if os.environ.get('FIXTURE_EOS'):
         prompt = self.root / "prompt.txt"
         prompt.write_text("Test")
         cache = self.root / "prompt-cache"
-        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
-        result = self.invoke(*args)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("inference", " ".join(json.loads(result.stdout)["errors"]))
-        self.assertEqual(list(cache.glob("*.cache")), [])
+        args = ("--run", "--prompt-file", str(prompt))
+        marker = " [end of text]\n\n\n"
+        for index, stdout in enumerate(("", marker, "[end of text]\n\n", "[end of text]" + marker)):
+            with self.subTest(stdout=stdout):
+                directory = cache / str(index)
+                result = self.invoke(*args, "--prompt-cache-dir", str(directory), env={"FIXTURE_STDOUT": stdout})
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("inference", " ".join(json.loads(result.stdout)["errors"]))
+                self.assertEqual(list(directory.glob("*.cache")), [])
         self.assertEqual(self.invoke("--run").returncode, 0)
-        self.assertEqual(self.invoke(*args, env={"FIXTURE_EOS": "1"}).returncode, 0)
+        self.assertEqual(self.invoke(*args, "--prompt-cache-dir", str(cache / "eos"), env={"FIXTURE_EOS": "1"}).returncode, 0)
+        self.assertEqual(self.invoke(*args, env={"FIXTURE_EOS": "1", "FIXTURE_STDOUT": marker}).returncode, 0)
+        self.assertEqual(self.invoke(*args, env={"FIXTURE_STDOUT": "answer" + marker}).returncode, 0)
 
     def test_profiles_inference_and_reuses_only_matching_prompt_cache(self):
         self.mock_runtime()
@@ -270,6 +294,19 @@ if os.environ.get('FIXTURE_EOS'):
         self.assertTrue(third["passed"], third)
         self.assertEqual(third["prompt_cache"], "created")
         self.assertEqual(len(list(cache.glob("*.cache"))), 2)
+
+    def test_prompt_cache_tracks_runtime_verbosity_support(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(self.root / "cache"))
+        # Keep the binary identity fixed while changing its advertised options.
+        for flag, expected in (("--verbosity-thold", "created"), ("--verbosity", "created"),
+                               ("--verbosity", "provided"), ("--verbosity-thold", "provided")):
+            with self.subTest(flag=flag, expected=expected):
+                result = self.invoke(*args, env=dict(os.environ, FIXTURE_EXTRA_HELP=flag))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(result.stdout)["prompt_cache"], expected)
 
     def test_prompt_cache_invalidates_when_a_runtime_library_changes(self):
         self.mock_runtime()

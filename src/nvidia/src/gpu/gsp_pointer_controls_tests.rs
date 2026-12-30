@@ -167,6 +167,26 @@ fn forward_escape_refuses_a_pointer_control() {
     }
 }
 
+/// The CPU-RM-only controls (`gsp_host_side_control`) never go to GSP-RM from the session forwarder either, on
+/// both GSP RPC ABIs (615 API clients: `server_tests`): ioctl and modeset dispatch both reach it only through `escape_forwards_flat`.
+#[test]
+fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
+    for abi in ABIS {
+        for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
+            assert!(
+                !escape_forwards_flat(abi, escape::RM_CONTROL, &control_top(cmd)),
+                "{abi:?} {cmd:#x}"
+            );
+            // other escapes carry no command at +8
+            assert!(escape_forwards_flat(
+                abi,
+                escape::RM_ALLOC,
+                &control_top(cmd)
+            ));
+        }
+    }
+}
+
 /// Every control the RM API node copies a nested buffer for keeps the user's pointer in its flat
 /// block, so none of them goes to GSP-RM flat on either ABI. Probed over the control table and
 /// stock's deprecated converter table (rmapi_deprecated_control.c:78-88), which is not exported.
@@ -206,4 +226,117 @@ fn nested_buffer_controls_never_go_flat() {
         planned.len() >= 15,
         "the nested-buffer plans moved: {planned:x?}"
     );
+}
+
+#[test]
+fn a_vf_forwards_no_control_that_holds_a_user_pointer() {
+    for abi in ABIS {
+        for cmd in FLAT_NVP64_CONTROLS {
+            assert!(
+                forwards_flat(abi, cmd) && !vf_forwards_flat(abi, cmd),
+                "{abi:?} {cmd:#x}"
+            );
+        }
+        assert!(!vf_forwards_flat(abi, 0x2080_0122));
+        assert!(vf_forwards_flat(abi, 0x2080_1116));
+    }
+}
+
+#[test]
+fn ga10x_route_refuses_v1_caps_controls_without_a_nested_buffer() {
+    for cmd in [
+        0x0080_1102,
+        0x0080_1301,
+        0x0080_1401,
+        0x0080_1701,
+        0x0080_1801,
+        0x2080_2a01,
+    ] {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+    }
+}
+
+/// The GA10x route (`gsp_route::pre`) never forwards a pointer control flat, whether or not
+/// the caller's block came with a nested buffer: every `NvP64` control of either ABI and every
+/// POINTER_CONTROLS entry. The examples from the finding are named. The three ROUTE_TO_PHYSICAL
+/// controls stock forwards flat, and ordinary inline controls, still go.
+#[test]
+fn ga10x_route_never_forwards_a_pointer_control_flat() {
+    for cmd in [
+        0x2080_0122,
+        0x0080_180f,
+        0x2080_016e,
+        0x2080_0610,
+        0xb06f_010c,
+    ] {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+    }
+    let all = NVP64_CONTROLS_620
+        .iter()
+        .chain(NVP64_CONTROLS_580.iter())
+        .chain(POINTER_CONTROLS.iter());
+    for &cmd in all {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+        assert!(!ga10x_route_forwards_flat(cmd, false), "{cmd:#x}");
+    }
+    for cmd in STOCK_FLAT
+        .into_iter()
+        .chain([0x2080_0102, 0x2080_1303, 0x0080_1307, 0x2080_0170])
+    {
+        assert!(ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+        assert!(!ga10x_route_forwards_flat(cmd, false), "{cmd:#x} nested");
+    }
+}
+
+#[test]
+fn msa_debug_values_travel_inline_and_return_only_on_success() {
+    use crate::rmapi::node::{ControlNode, Nested};
+    type Node = ControlNode<4, 16>;
+    let mut top = control_top(0x0073_136a);
+    idx::put_u32(&mut top, 24, 64);
+    let mut v1 = [0xb5; 64];
+    let ptr = 0x7fff_1234_5678;
+    idx::put_u64(&mut v1, 56, ptr);
+    assert_eq!(
+        Node::nested_plan(&top, &v1),
+        Some(Nested {
+            input: ptr,
+            output: ptr,
+            len: 26,
+        })
+    );
+    for result in [0, status::NOT_SUPPORTED.0] {
+        let mut debug = [0x37; 26];
+        let st = set_msa_properties(&v1, &mut debug, |cmd, v2| {
+            assert_eq!((cmd, v2.len()), (0x0073_1381, 80));
+            assert_eq!(v2[..52], v1[..52]);
+            assert_eq!(v2[52..54], [1, 0]);
+            assert_eq!(v2[54..], [0x37; 26]);
+            v2.fill(0x68);
+            result
+        });
+        assert_eq!(st, result);
+        assert_eq!(debug, [if result == 0 { 0x68 } else { 0x37 }; 26]);
+    }
+    idx::put_u64(&mut v1, 56, 0);
+    assert_eq!(Node::nested_plan(&top, &v1), None);
+    assert_eq!(
+        set_msa_properties(&v1, &mut [], |cmd, v2| {
+            assert_eq!(cmd, 0x0073_1381);
+            assert_eq!(v2[52..], [0; 28]);
+            0
+        }),
+        0
+    );
+}
+
+#[test]
+fn msa_refuses_incomplete_buffers_before_sending() {
+    let v1 = [1; 64];
+    for (len, nested) in [(63, 26), (64, 0), (64, 25), (64, 27)] {
+        assert_eq!(
+            set_msa_properties(&v1[..len], &mut [0; 27][..nested], |_, _| panic!()),
+            status::INVALID_ARGUMENT.0
+        );
+    }
 }

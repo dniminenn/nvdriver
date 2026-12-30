@@ -5,7 +5,10 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 457
+RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
+RMAPI_BATCH_EXTRA_CHECKS = 2
+# Assertions of tests/vm/gp100_profile.c.
+GP100_CHECKS = 89
 
 
 def _exact_int(record, field, expected):
@@ -68,17 +71,50 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: invalid GPU parity claim")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
+    capabilities = re.findall(r"NV_RS_VM_PAGE_BATCH_CAPABILITY ([01])(?:\s|$)", serial)
+    user_modes = re.findall(r"NV_RS_VM_PAGE_BATCH_USER_MODE ([01])(?:\s|$)", serial)
+    if (len(capabilities) != 2 or len(set(capabilities)) != 1 or
+            user_modes != capabilities):
+        errors.append("missing or inconsistent page batch capability evidence")
+    batch_enabled = capabilities == ["1", "1"]
+    if batch_enabled:
+        for marker in ("NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_REFS_RESTORED",
+                       "NV_RS_VM_BATCH_RETRY_PASS"):
+            if serial.count(marker) != 2:
+                errors.append("expected two " + marker + " results")
+        blocks = re.findall(r"NV_RS_VM_PAGE_BATCH_BEGIN(.*?)NV_RS_VM_PAGE_BATCH_END", serial, re.S)
+        if len(blocks) != 2:
+            errors.append("expected two page batch benchmark blocks")
+        for block in blocks:
+            pairs = re.findall(r"NV_RS_VM_PAGE_BATCH_PAIR (\{[^\n]*\})", block)
+            try:
+                rows = [json.loads(row) for row in pairs]
+                expected = [(pages, pair) for pages in (16, 512) for pair in range(16)]
+                if (len(rows) != 32 or
+                    any(set(row) != {"pages", "pair", "maps", "scalar_ns", "batch_ns"}
+                        or any(type(value) is not int for value in row.values())
+                        or row["maps"] != 8 or min(row["scalar_ns"], row["batch_ns"]) <= 0
+                        for row in rows) or
+                    [(row["pages"], row["pair"]) for row in rows] != expected):
+                    errors.append("invalid page batch pairs")
+            except (TypeError, ValueError, KeyError):
+                errors.append("unreadable page batch pairs")
+    elif any(marker in serial for marker in (
+            "NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_REFS_RESTORED",
+            "NV_RS_VM_BATCH_RETRY_PASS", "NV_RS_VM_PAGE_BATCH_BEGIN",
+            "NV_RS_VM_PAGE_BATCH_END", "NV_RS_VM_PAGE_BATCH_PAIR")):
+        errors.append("unexpected batch evidence on scalar-only build")
     # RM API control node driven from guest userspace, once per module load.
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
     if len(rmapi) != 2:
         errors.append("expected two RM API userspace results")
-    for text in rmapi:
+    for text, checks in zip(rmapi, RMAPI_USER_CHECKS):
         try:
             record = json.loads(text)
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        expected = {"checks": RMAPI_USER_CHECKS, "gpus": 1, "gpu_id": 1}
+        expected = {"checks": checks + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
         if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:
@@ -88,9 +124,32 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"missing clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
-    # "rmapi memory:" is the node's report of system memory records left at its exit.
-    for bad in ("refcount_t: underflow", "BUG: scheduling while atomic", "use-after-free",
-                "rmapi memory:", "Bad page state", "BUG: Bad page"):
+    # "rmapi memory:" is the node's report of system memory records left at its exit. The rest are the
+    # kernel's own reports, those of KASAN, KCSAN, UBSAN, lockdep, kmemleak and debugobjects included.
+    for bad in ("refcount_t: underflow", "use-after-free", "rmapi memory:", "Bad page state",
+                "KASAN:", "KCSAN:", "UBSAN:", "possible circular locking", "possible recursive locking",
+                "inconsistent lock state", "suspicious RCU usage", "lock held when returning to user space",
+                "trying to register non-static key", "bad unlock balance", "held lock freed",
+                "suspected memory leaks"):
         if bad in serial:
             errors.append("guest reported a lifetime/context violation: " + bad)
+    # "BUG:" as a word of its own, and any debugobjects line but its selftest's success.
+    for bad, pattern in (("BUG:", r"(?<![A-Za-z])BUG:"), ("ODEBUG:", r"ODEBUG: (?!selftest passed)")):
+        if re.search(pattern, serial):
+            errors.append("guest reported a lifetime/context violation: " + bad)
+    return errors
+
+
+def validate_gp100_result(serial, iommu):
+    """The last module load of a boot, which runs the GP100 profile and nothing else."""
+    errors = []
+    if "NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL" in serial:
+        errors.append("guest reported a GP100 load or unload failure")
+    domain = "true" if iommu else "false"
+    expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
+    found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
+    if found != [expected]:
+        errors.append(f"expected one GP100 result {expected}, found {found}")
+    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+        errors.append("missing clean unload after the GP100 profile")
     return errors

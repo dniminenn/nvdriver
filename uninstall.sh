@@ -8,6 +8,12 @@
 # /lib/firmware/nvidia-rs. Set UNLOAD=0 to leave the running modules loaded until the next boot.
 set -euo pipefail
 
+# The privileged steps below all call sudo, also when this runs as root.
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "ERROR: uninstall.sh needs sudo, also when run as root. Install the sudo package first." >&2
+  exit 2
+fi
+
 UNLOAD=${UNLOAD:-1}
 REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
@@ -75,6 +81,7 @@ alias_mount_state() {
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
+    sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
     # Keep the daemon if it can serve stock GPUs or the module state is unknown.
     if module_list=$(lsmod) &&
         grep -q '^nvidia_rs ' <<<"$module_list" &&
@@ -122,6 +129,7 @@ if [ "$UNLOAD" = "1" ]; then
       fi
       if ! sudo umount "$f" 2>/dev/null; then
         echo "ERROR: could not unmount verified alias $f." >&2
+        echo "       Check GPU users with 'sudo fuser -v /dev/nvidia*', stop them, and retry." >&2
         cleanup_failed=1
         continue
       fi
@@ -205,9 +213,17 @@ if [ "$UNLOAD" = "1" ]; then
             unbound+=("${d##*/}")
           fi
         done
+        unbound_plat=()
+        for d in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
+          [ -e "$d" ] && [ -L "$d" ] || continue
+          [ "${d##*/}" != "module" ] || continue
+          if echo "${d##*/}" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind >/dev/null; then
+            unbound_plat+=("${d##*/}")
+          fi
+        done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if [ $((${#unbound[@]} + ${#unbound_plat[@]})) -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then
@@ -216,6 +232,10 @@ if [ "$UNLOAD" = "1" ]; then
           for bdf in ${unbound[@]+"${unbound[@]}"}; do
             echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
               echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+          done
+          for pdev in ${unbound_plat[@]+"${unbound_plat[@]}"}; do
+            echo "$pdev" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind >/dev/null ||
+              echo "WARN: $pdev has no driver; rebind it with: echo $pdev | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind" >&2
           done
         fi
         continue
@@ -241,12 +261,21 @@ else
 fi
 
 echo "== remove host configuration =="
+# Always stop nvdriver-tune.service before removing its binary and unit, even when UNLOAD=0.
+if have_systemd; then
+  if ! sudo systemctl stop nvdriver-tune.service 2>/dev/null &&
+     systemctl is-active --quiet nvdriver-tune.service 2>/dev/null; then
+    echo "WARN: failed to stop nvdriver-tune.service; check 'systemctl status nvdriver-tune.service'." >&2
+  fi
+fi
 for f in \
   /etc/modprobe.d/nvdriver.conf \
   /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
+  /usr/local/sbin/nvdriver-tune \
+  /etc/default/nvdriver-tune \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do
   if [ -e "$f" ]; then
     sudo rm -f -- "$f"
@@ -254,13 +283,15 @@ for f in \
   fi
 done
 sudo rmdir /etc/systemd/system/nvidia-cdi-refresh.service.d 2>/dev/null || true
-if [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
-  if have_systemd; then
-    sudo systemctl disable nvdriver-devnodes.service 2>/dev/null || true
+for unit in nvdriver-devnodes.service nvdriver-tune.service; do
+  if [ -e "/etc/systemd/system/$unit" ]; then
+    if have_systemd; then
+      sudo systemctl disable "$unit" 2>/dev/null || true
+    fi
+    sudo rm -f "/etc/systemd/system/$unit"
+    echo "removed /etc/systemd/system/$unit"
   fi
-  sudo rm -f /etc/systemd/system/nvdriver-devnodes.service
-  echo "removed /etc/systemd/system/nvdriver-devnodes.service"
-fi
+done
 if have_systemd; then
   sudo systemctl daemon-reload 2>/dev/null || true
 fi

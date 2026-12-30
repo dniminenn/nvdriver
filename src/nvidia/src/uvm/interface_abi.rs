@@ -1,5 +1,6 @@
 //! Exact 580.178.04 C ABI layouts for the `nvUvmInterface*` RM<->UVM boundary
-//! (`/usr/src/nvidia-srv-580.178.04/common/inc/nv_uvm_types.h`).
+//! (`/usr/src/nvidia-srv-580.178.04/common/inc/nv_uvm_types.h`), with the
+//! 620.73.04 field additions behind `cfg(nv_rs_uvm_abi_620)`.
 //!
 //! Every struct size, alignment, and field offset is verified by compile-time
 //! `size_of`/`offset_of!` assertions against the C compiler's layout of
@@ -28,7 +29,13 @@ pub enum UvmLinkType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPlatformInfo {
     pub ats_supported: u8,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub non_ats_device_present: u8,
     pub conf_computing_enabled: u8,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub tdisp_enabled: u8,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub cdmm_enabled: u8,
 }
 
 #[repr(C)]
@@ -43,6 +50,20 @@ pub struct UvmGpuClientInfo {
 pub struct UvmGpuConfComputeCaps {
     pub b_conf_computing_enabled: u8,
     pub b_key_rotation_enabled: u8,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub bmsai_enabled: u8,
+}
+
+/// 620 `flaWindowForCpuMemNode` (`nv_uvm_types.h` UvmGpuInfo tail).
+#[cfg(nv_rs_uvm_abi_620)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UvmFlaWindowForCpuMemNode {
+    pub b_supported: u8,
+    pub fla_start: u64,
+    pub fla_size: u64,
+    pub dma_addr_base: u64,
+    pub b_identity_dma_map: u8,
 }
 
 #[repr(C)]
@@ -83,6 +104,10 @@ pub struct UvmGpuInfo {
     pub cdmm_enabled: u8,
     pub nvl_direct_connect: u8,
     pub nvl_direct_connect_memory_window_start: u64,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub gpu_arch_is_zero_fb: u8,
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub fla_window_for_cpu_mem_node: UvmFlaWindowForCpuMemNode,
 }
 
 #[repr(C)]
@@ -195,6 +220,8 @@ pub mod ce_cap_bits {
     pub const NVLINK_P2P: u16 = 1 << 6;
     pub const P2P: u16 = 1 << 7;
     pub const SECURE: u16 = 1 << 8;
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub const SCRUB: u16 = 1 << 9;
 }
 
 #[repr(C)]
@@ -253,14 +280,42 @@ pub struct UvmGpuP2PCapsParams {
     pub total_link_line_rate_mbps: u32,
     pub bar1_dma_address: [u64; 2],
     pub bar1_dma_size: [u64; 2],
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub bar1_pcie_atomics: [u8; 2],
 }
 
-// Compile-time C ABI verification against 580.178.04 `nv_uvm_types.h`.
+// Compile-time C ABI verification against 580.178.04 `nv_uvm_types.h`
+// (620.73.04 sizes/offsets cfg-paired where the layouts diverge).
 const _: () = {
+    #[cfg(not(nv_rs_uvm_abi_620))]
     assert!(size_of::<UvmPlatformInfo>() == 2 && align_of::<UvmPlatformInfo>() == 1);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(size_of::<UvmPlatformInfo>() == 5 && align_of::<UvmPlatformInfo>() == 1);
+    #[cfg(not(nv_rs_uvm_abi_620))]
+    assert!(offset_of!(UvmPlatformInfo, conf_computing_enabled) == 1);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmPlatformInfo, conf_computing_enabled) == 2);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmPlatformInfo, non_ats_device_present) == 1);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmPlatformInfo, tdisp_enabled) == 3);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmPlatformInfo, cdmm_enabled) == 4);
     assert!(size_of::<UvmGpuClientInfo>() == 8 && align_of::<UvmGpuClientInfo>() == 4);
+    #[cfg(not(nv_rs_uvm_abi_620))]
     assert!(size_of::<UvmGpuConfComputeCaps>() == 2 && align_of::<UvmGpuConfComputeCaps>() == 1);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(size_of::<UvmGpuConfComputeCaps>() == 3 && align_of::<UvmGpuConfComputeCaps>() == 1);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmGpuConfComputeCaps, bmsai_enabled) == 2);
+    #[cfg(not(nv_rs_uvm_abi_620))]
     assert!(size_of::<UvmGpuInfo>() == 240 && align_of::<UvmGpuInfo>() == 8);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(size_of::<UvmGpuInfo>() == 288 && align_of::<UvmGpuInfo>() == 8);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmGpuInfo, gpu_arch_is_zero_fb) == 240);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmGpuInfo, fla_window_for_cpu_mem_node) == 248);
     assert!(offset_of!(UvmGpuInfo, uuid) == 0x40);
     assert!(offset_of!(UvmGpuInfo, gpu_arch) == 0x50);
     assert!(offset_of!(UvmGpuInfo, host_class) == 0x58);
@@ -291,7 +346,12 @@ const _: () = {
     assert!(offset_of!(UvmGpuAddressSpaceInfo, max_subctx_count) == 0x20);
     assert!(offset_of!(UvmGpuAddressSpaceInfo, smc_gpc_count) == 0x2c);
 
+    #[cfg(not(nv_rs_uvm_abi_620))]
     assert!(size_of::<UvmGpuP2PCapsParams>() == 64 && align_of::<UvmGpuP2PCapsParams>() == 8);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(size_of::<UvmGpuP2PCapsParams>() == 72 && align_of::<UvmGpuP2PCapsParams>() == 8);
+    #[cfg(nv_rs_uvm_abi_620)]
+    assert!(offset_of!(UvmGpuP2PCapsParams, bar1_pcie_atomics) == 64);
     assert!(offset_of!(UvmGpuP2PCapsParams, p2p_link) == 0x10);
     assert!(offset_of!(UvmGpuP2PCapsParams, bar1_dma_address) == 0x20);
     assert!(offset_of!(UvmGpuP2PCapsParams, bar1_dma_size) == 0x30);
@@ -337,6 +397,9 @@ const _: () = {
 /// - GB20x (`Blackwell2`) reports `BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`), `BLACKWELL_DMA_COPY_B` (`0xcab5`),
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
+    // Kepler's family-only baseline is the A class set (the GTX 770/GK104
+    // target). Per-chip callers select GK110/GK208 through
+    // `arch_uvm_classes_for_chip`.
     uvm_class_profile(family, 0).as_tuple()
 }
 
@@ -377,17 +440,29 @@ impl UvmClassProfile {
 }
 
 pub const fn uvm_class_profile(family: ArchFamily, implementation: u32) -> UvmClassProfile {
-    use crate::gpu::chip_arch::primary_classes;
+    uvm_class_profile_for_chip(family, 0, implementation)
+}
+
+/// Exact per-chip UVM class profile. Kepler needs the unscaled architecture
+/// as well as the implementation because implementation 6 occurs in two
+/// Kepler architectures with different class sets.
+pub const fn uvm_class_profile_for_chip(
+    family: ArchFamily,
+    boot42_arch: u32,
+    implementation: u32,
+) -> UvmClassProfile {
+    use crate::gpu::chip_arch::primary_classes_for_chip;
     // Retain the existing Rubin UVM ABI, distinct from Rubin primary classes.
-    let classes = primary_classes(
+    let classes = primary_classes_for_chip(
         match family {
             ArchFamily::Rubin => ArchFamily::Blackwell1,
             _ => family,
         },
+        boot42_arch,
         implementation,
     );
     let access = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
         ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 2,
         _ => 1,
     };
@@ -407,28 +482,25 @@ pub const fn arch_uvm_classes_for_chip(
 ) -> (u32, u32, u32, u32) {
     let chip = (gpu_arch & 0x1f0) | (gpu_implementation & 0x0f);
     let implementation = match (family, chip) {
-        (ArchFamily::Pascal, 0x130..=0x13f) | (ArchFamily::Ampere, 0x170..=0x17f) => chip & 0xf,
+        (ArchFamily::Kepler, 0x0e0..=0x10f)
+        | (ArchFamily::Pascal, 0x130..=0x13f)
+        | (ArchFamily::Ampere, 0x170..=0x17f) => chip & 0xf,
         _ => 0,
     };
-    uvm_class_profile(family, implementation).as_tuple()
+    let boot42_arch = match family {
+        ArchFamily::Kepler => chip >> 4,
+        _ => 0,
+    };
+    uvm_class_profile_for_chip(family, boot42_arch, implementation).as_tuple()
 }
 
 /// Exact per-chip UVM class lookup from raw `NV_PMC_BOOT_0` (`boot0`).
 pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
     let arch = (boot0 >> 20) & 0x1ff;
-    let family = match arch {
-        0x110..=0x11f => ArchFamily::Maxwell1,
-        0x120..=0x12f => ArchFamily::Maxwell2,
-        0x130..=0x13f => ArchFamily::Pascal,
-        // GV100 (0x140) and the Tegra194 integrated GV11B (0x150, `boot42_arch` 0x15).
-        0x140..=0x15f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        _ => ArchFamily::Volta,
+    // The arch ladder lives in one place: `ArchFamily::from_boot0_arch`.
+    let family = match ArchFamily::from_boot0_arch(arch) {
+        Some(family) => family,
+        None => ArchFamily::Volta,
     };
     arch_uvm_classes_for_chip(family, arch & 0x1f0, arch & 0x0f)
 }
@@ -494,6 +566,29 @@ mod tests {
         assert_eq!(
             arch_uvm_classes_for_chip(ArchFamily::Volta, 0x150, 0xb),
             (0xc36f, 0xc3b5, 0xc3c0, 1)
+        );
+    }
+
+    #[test]
+    fn kepler_uvm_classes_follow_the_470_per_chip_class_sets() {
+        // GK104/GK106/GK107 use the A classes.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x0e0, 6),
+            (0xa06f, 0xa0b5, 0xa0c0, 0)
+        );
+        // GK110 uses the B compute, graphics, and channel classes.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x0f0, 0),
+            (0xa16f, 0xa0b5, 0xa1c0, 0)
+        );
+        // GK208B and GK208 use B compute/graphics but retain the A channel.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x100, 6),
+            (0xa06f, 0xa0b5, 0xa1c0, 0)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x100, 8),
+            (0xa06f, 0xa0b5, 0xa1c0, 0)
         );
     }
 

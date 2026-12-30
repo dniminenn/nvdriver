@@ -14,11 +14,15 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod backing_set;
+pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+pub mod clock_log;
+pub mod control_access;
 mod control_lookup;
 pub mod control_table;
 mod ctrl_common;
@@ -35,11 +39,21 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+mod gv100_clock_steps;
+mod hdmi_frl;
+pub mod kepler470_abi;
+mod kepler470_tables;
+pub mod l2_layout;
+mod maxwell_limits;
+pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
+pub mod page_set;
 pub mod pid_info;
+pub mod power_log;
+pub mod prom_copy;
 pub mod providers;
 pub mod r620_translate;
 pub mod rusd;
@@ -47,6 +61,7 @@ pub mod server;
 pub mod slab;
 pub mod status;
 pub mod system;
+pub mod util_log;
 pub mod vaspace;
 
 /// Runs an extended control through the REA batches in their established order.
@@ -68,9 +83,16 @@ pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_rs_abi
 }
 
 #[cfg(test)]
+mod bios_info_v2_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod bios_info_v2_vectors;
+#[cfg(test)]
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod client_vram_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
@@ -83,5 +105,7 @@ mod memory_tests;
 mod oracle_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod scrub_glue_tests;
 #[cfg(test)]
 mod server_tests;

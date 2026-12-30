@@ -20,6 +20,21 @@ MODULE = ROOT / "tools/vm/run_guest.py"
 sys.path.insert(0, str(MODULE.parent))
 
 
+class MarkerChannelTests(unittest.TestCase):
+    """Result markers must not travel through the tty shared with kernel messages (they get split mid-line)."""
+
+    def test_guest_boots_with_unlimited_kmsg_and_markers_use_it(self):
+        self.assertIn("printk.devkmsg=on", MODULE.read_text(encoding="utf-8"))
+        init = (ROOT / "tools/vm/build_initramfs.sh").read_text(encoding="utf-8")
+        script = init[init.index("cat > \"$FS/init\" <<'INIT'"):init.index("\nINIT\n")]
+        self.assertIn("mark() { echo \"$*\" > /dev/kmsg; }", script)
+        for line in script.splitlines():
+            if "NV_RS_VM_" in line and "mark" not in line and not line.lstrip().startswith("#"):
+                self.fail("init writes a marker through the tty: " + line)
+        user = (ROOT / "tests/vm/rmapi_user_test.c").read_text(encoding="utf-8")
+        self.assertNotRegex(user, r'(?:puts|printf)\(\s*"NV_RS_VM_')
+
+
 class GuestReportTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -36,10 +51,10 @@ class GuestReportTests(unittest.TestCase):
         self.report.parent.mkdir()
         self.report.write_text('{"passed": true, "from_previous_run": true}\n', encoding="utf-8")
 
-    def run_fixture(self, launch):
+    def run_fixture(self, launch, *, kvm_access=True):
         with (
             patch.object(sys, "argv", [str(self.runner)]),
-            patch.object(os, "access", return_value=True),
+            patch.object(os, "access", return_value=kvm_access),
             patch.object(subprocess, "run", launch),
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -54,7 +69,7 @@ class GuestReportTests(unittest.TestCase):
 
     def test_malformed_serial_result_writes_a_failed_report(self):
         outcome = subprocess.CompletedProcess([], 0, '[timestamp] NV_RS_VM_PASS {"checks":wrong}\n', "")
-        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
     def test_tcg_uses_a_software_cpu_without_the_kvm_group_helper(self):
@@ -74,6 +89,72 @@ class GuestReportTests(unittest.TestCase):
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
 
+    def test_invalid_guest_settings_replace_the_previous_report(self):
+        serial = self.report.with_name("vm-adapter-serial.log")
+        previous = self.report.read_bytes()
+        for setting, value in (("NV_RS_VM_RAM_MB", "0"), ("NV_RS_VM_ACCEL", "typo")):
+            with self.subTest(setting=setting):
+                serial.write_text("previous guest", encoding="utf-8")
+                self.report.write_bytes(previous)
+                launch = Mock(side_effect=AssertionError("unexpected guest command"))
+                env = {"NV_RS_VM_RAM_MB": "1024", "NV_RS_VM_ACCEL": "tcg"}
+                env[setting] = value
+                diagnostic = io.StringIO()
+                with patch.dict(os.environ, env), contextlib.redirect_stderr(diagnostic):
+                    errors = self.run_fixture(launch)
+                launch.assert_not_called()
+                self.assertIn(f"invalid {setting}", diagnostic.getvalue())
+                self.assertIn(diagnostic.getvalue().strip(), errors)
+                report = json.loads(self.report.read_text(encoding="utf-8"))
+                self.assertIsNone(report["exit_code"])
+                self.assertFalse(report["timeout"])
+                self.assertEqual(report["guest_results"], [])
+                self.assertEqual(report["command"], [])
+                self.assertEqual(report["inputs"], {})
+                self.assertEqual(serial.read_bytes(), b"")
+
+    def check_preparation_failure(self, accel, expected):
+        serial = self.report.with_name("vm-adapter-serial.log")
+        serial.write_bytes(b"previous guest")
+        launch = Mock(side_effect=AssertionError("unexpected guest command"))
+        env = {"NV_RS_VM_RAM_MB": "1024", "NV_RS_VM_ACCEL": accel}
+        with patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+            errors = self.run_fixture(launch, kvm_access=False)
+        self.assertIn(expected, diagnostic.getvalue())
+        self.assertIn(diagnostic.getvalue().strip(), errors)
+        self.assertEqual(serial.read_bytes(), b"")
+        self.assertEqual(json.loads(self.report.read_text())["command"], [])
+
+    def test_unmapped_kvm_user_replaces_the_previous_report(self):
+        with patch("pwd.getpwuid", side_effect=KeyError("no such uid")):
+            self.check_preparation_failure("kvm", "no such uid")
+
+    def test_initramfs_loop_replaces_the_previous_report(self):
+        initrd = self.root / "target/vm/initramfs.cpio.gz"
+        initrd.unlink()
+        initrd.symlink_to(initrd.name)
+        self.check_preparation_failure("tcg", initrd.name)
+
+    def test_nonzero_exit_without_guest_results_reports_process_diagnostics(self):
+        for stderr in ("sudo: interactive authentication is required\n", ""):
+            with self.subTest(stderr=stderr):
+                outcome = subprocess.CompletedProcess([], 1, "", stderr)
+                errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
+                message = "EDU guest command exited with status 1 without a valid guest result"
+                expected = f"{message}: {stderr.strip()}" if stderr else message
+                self.assertIn(expected, errors)
+                self.assertIn("expected one MSI and one INTx result", errors)
+                report = json.loads(self.report.read_text())
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["guest_results"], [])
+                serial = self.report.with_name("vm-adapter-serial.log").read_text()
+                self.assertEqual(serial, stderr)
+
+    def test_zero_exit_without_guest_results_is_only_a_validation_failure(self):
+        outcome = subprocess.CompletedProcess([], 0, "", "guest diagnostic")
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
+        self.assertEqual(errors, ["expected one MSI and one INTx result"])
+
     def test_non_utf8_diagnostics_replace_the_previous_report(self):
         run = subprocess.run
 
@@ -92,7 +173,7 @@ class GuestReportTests(unittest.TestCase):
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()
         outcome = subprocess.CompletedProcess([], 1, "", "synthetic missing kernel")
-        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertTrue(any(
             error.startswith("cannot hash EDU guest input target/vm/vmlinuz:")
             for error in errors
@@ -163,7 +244,7 @@ class GuestReportTests(unittest.TestCase):
         with (self.root / "target/vm/.build.lock").open("w") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX)
             result = subprocess.run(
-                [sys.executable, self.runner], capture_output=True, timeout=3,
+                [sys.executable, self.runner], check=False, capture_output=True, timeout=3,
                 env={**os.environ, "PYTHONPATH": str(MODULE.parent), "PATH": str(self.root),
                      "NV_RS_VM_ACCEL": "tcg"},
             )
@@ -187,7 +268,7 @@ class GuestReportTests(unittest.TestCase):
             shutil.copyfile(ROOT / "reports" / report_name, self.report.parent / report_name)
 
         result = subprocess.run(
-            [sys.executable, gate, "-q"], capture_output=True,
+            [sys.executable, gate, "-q"], check=False, capture_output=True,
             env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)

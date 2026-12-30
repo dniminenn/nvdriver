@@ -11,6 +11,7 @@
 #include <linux/types.h>
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
+extern u32 nv_rs_uvm_iface_abi_word(void);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
@@ -59,7 +60,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out);
+extern u32 nv_rs_uvm_iface_retain_channel_instance(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out, u32 *sysmem_out, u32 *in_subctx_out, u32 *subctx_id_out, u32 *tsg_max_subctx_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -74,7 +75,7 @@ extern void nv_rs_uvm_iface_pma_unregister_eviction_callbacks(void);
 extern u32 nv_rs_uvm_iface_init_fault_info(u64 device, u32 *replayable_sz_out, u32 *non_replayable_sz_out, u64 *bar0_vaddr_out, u64 *ring_cpu_out, u32 *handle_out);
 extern u32 nv_rs_uvm_iface_destroy_fault_info(u64 device);
 extern u32 nv_rs_uvm_iface_get_external_alloc_ptes(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 caching_type, u32 mapping_type, u32 format_type, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
-extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
+extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 mapping_type, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_get_channel_resource_ptes(u64 va_space, u64 resource_descriptor, u64 offset, u64 size, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_pma_alloc_pages(u64 pma, u64 page_size, u64 *out_pages, size_t page_count);
 extern u32 nv_rs_uvm_iface_pma_pin_pages(u64 pma, const u64 *pages_ptr, size_t page_count, u64 page_size);
@@ -156,7 +157,7 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_dup_memory);
 EXPORT_SYMBOL(nv_rs_uvm_iface_free_duped_handle);
 EXPORT_SYMBOL(nv_rs_uvm_iface_memory_cpu_map);
 EXPORT_SYMBOL(nv_rs_uvm_iface_memory_cpu_unmap);
-EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel);
+EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel_instance);
 EXPORT_SYMBOL(nv_rs_uvm_iface_bind_channel_resources);
 EXPORT_SYMBOL(nv_rs_uvm_iface_stop_channel);
 EXPORT_SYMBOL(nv_rs_uvm_iface_release_channel);
@@ -193,3 +194,4 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
+EXPORT_SYMBOL(nv_rs_uvm_iface_abi_word);

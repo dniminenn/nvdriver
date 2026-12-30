@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 
@@ -91,6 +92,32 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(result["passes_declared_checks"])
         self.assertFalse(result["all_performance_capture_contents_checked"])
 
+    def test_legacy_pass_is_not_content_checked_pass(self):
+        rows = [self.row(0x17), self.row(0x19)]
+        matrix = {"schema": 1, "candidate_commit": COMMIT, "architectures": rows}
+        path = self.root / "matrix.json"
+        path.write_text(json.dumps(matrix))
+        script = Path(__file__).resolve().parents[2] / "tools/qualify_composable_hardware.py"
+        command = [sys.executable, "-OB", str(script), str(path), "--artifact-dir", str(self.root)]
+        normal = subprocess.run(command, check=False, capture_output=True, text=True)
+        strict = subprocess.run(command + ["--require-content-checked"], check=False, capture_output=True, text=True)
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertEqual(strict.returncode, 1, strict.stderr)
+        self.assertEqual(json.loads(normal.stdout), json.loads(strict.stdout))
+        result = json.loads(strict.stdout)
+        self.assertTrue(result["passes_declared_checks"])
+        self.assertFalse(result["passes_content_checked_gate"])
+        self.assertEqual(len(result["content_checked_gate_blockers"]), 2)
+        for row in rows:
+            name = row["performance"]["path"]
+            data = json.loads((self.root / name).read_bytes())
+            row["performance"] = self.report(name, structured_captures(data, self.root))
+        result = self.check(rows)
+        self.assertTrue(result["all_performance_capture_contents_checked"])
+        self.assertFalse(result["passes_content_checked_gate"])
+        self.assertEqual(result["content_checked_gate_blockers"],
+                         ["build receipts not checked for every architecture"])
+
     def test_two_architectures_required(self):
         a, b = self.row(0x17), self.row(0x19)
         self.assertFalse(self.check([])["passes_declared_checks"])
@@ -147,7 +174,11 @@ class MatrixTests(unittest.TestCase):
         for field, value in [("effective_runtime_engines", False), ("driver_final", "nvidia_rs"),
                              ("module_loaded_final", True), ("error", "cleanup failed")]:
             with self.subTest(field=field):
-                bad = self.modify_report(b, "first_open", lambda d: d.update({field: value}))
+                bad = self.modify_report(
+                    b,
+                    "first_open",
+                    lambda d, field=field, value=value: d.update({field: value}),
+                )
                 self.assertFalse(self.check([a, bad])["passes_declared_checks"])
 
     def test_host_firmware_and_revision_attestations_required(self):
@@ -158,6 +189,26 @@ class MatrixTests(unittest.TestCase):
                 bad = copy.deepcopy(b)
                 bad.pop(field)
                 self.assertFalse(self.check([a, bad])["passes_declared_checks"])
+
+    def test_unlocked_comparison_cannot_qualify(self):
+        def declare(candidate_state, comparison):
+            def update(d):
+                d.update(schema=3, comparison=comparison)
+                for pair in d["pairs"]:
+                    for role, state in (("stock", "locked"), ("candidate", candidate_state)):
+                        pair[role].update(unlock_state=state, conditions={
+                            "workload_size": "fixture", "cache_state": "cold",
+                            "concurrent_clients": 1, "warmup_iterations": 0})
+                structured_captures(d, self.root)
+            return update
+        rows = [self.row(0x14), self.row(0x17)]
+        matched = self.modify_report(rows[1], "performance", declare("locked", "stock-matched"))
+        self.assertTrue(self.check([rows[0], matched])["passes_declared_checks"])
+        unlocked = self.modify_report(rows[1], "performance", declare("unlocked", "unlocked"))
+        result = self.check([rows[0], unlocked])
+        self.assertFalse(result["passes_declared_checks"])
+        self.assertEqual(result["rows"][1]["blockers"],
+                         ["unlocked comparison cannot qualify stock-matched performance"])
 
     def test_individual_adverse_pair_blocks_even_when_median_improves(self):
         a, b = self.row(0x17), self.row(0x19)

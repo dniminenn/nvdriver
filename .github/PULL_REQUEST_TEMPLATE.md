@@ -8,6 +8,14 @@
 
 - Evidence category: `[ ] Static REA / disassembly` | `[ ] Offline unit / oracle tests` | `[ ] QEMU EDU / --iommu` | `[ ] Physical silicon (specify GPU)`
 
+## Future-generation integration (when applicable)
+
+- Affected generation/component, reused and changed contracts, and impact on older hardware:
+- Evidence and remaining unknowns:
+- Human-authored guide updated, or explanation of why no update is needed:
+- Relevant domain reviewer requested:
+- [ ] Contributor map checked; regenerated only if its domain definitions or guidance changed
+
 ## Validation Checklist
 
 - [ ] `cargo fmt --all -- --check`
@@ -18,3 +26,4 @@
 - [ ] `python3 tests/kernel-module-gate/test_gate_cases.py` + `test_kernel_archive.py`
 - [ ] QEMU EDU non-IOMMU & `--iommu` guest tests (required for kernel C/adapter/DMA/lifecycle changes)
 - [ ] No artificial NVIDIA software locks reintroduced; MIT clean-room only
+- [ ] All commits are signed off (`git commit -s`, recommended; see CONTRIBUTING.md)

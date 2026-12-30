@@ -10,7 +10,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -66,12 +66,6 @@
     }
   ],
   "command": [
-    "sudo",
-    "-n",
-    "-u",
-    "geodd",
-    "-g",
-    "kvm",
     "qemu-system-x86_64",
     "-machine",
     "q35,accel=kvm",
@@ -94,17 +88,17 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/home/geodd/nvidia-driver-rs/target/vm/vmlinuz",
+    "target/vm/edu-vmlinuz",
     "-initrd",
-    "/home/geodd/nvidia-driver-rs/target/vm/initramfs.cpio.gz",
+    "target/vm/initramfs.cpio.gz",
     "-append",
-    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel"
+    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on"
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "cf1e0253b927894015bc84e39ba3b481a3b034230caf81db2fc4dced3dcf5576",
-    "target/vm/initramfs.cpio.gz": "d62f1faae7d4e8501b0dbfb5dd8bbc2ffd7ef84d25f3b70e97b2b58d22b1c5e9",
-    "target/vm-module/nv_rs_edu_test.ko": "e32d05014a8066350aa96b22261ed0764f6bbdee4671d8f99b7ec4e03f481e56"
+    "target/vm/edu-vmlinuz": "586c6b86509c5b91bcd0c04416d4a0dcd7e2526bb48242497dd6d30599fa7e27",
+    "target/vm/initramfs.cpio.gz": "e0f4f462df24c73407d0d88cd0618437b926fa81ba93a47cd5cbf8e80d2fe43b",
+    "target/vm-module/nv_rs_edu_test.ko": "c5cafbbec87aa856083cfe45721c9012f2c1af9dd05b6ed83175040005a29d5f"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

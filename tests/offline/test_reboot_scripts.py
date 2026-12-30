@@ -7,6 +7,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,12 +16,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POST_REBOOT = ROOT / "tools" / "post_reboot.sh"
 EMERGENCY_REBOOT = ROOT / "tools" / "emergency_reboot.sh"
+SUBPROCESS_TIMEOUT = 30
 
 
 class RebootScriptOfflineTests(unittest.TestCase):
     def test_posix_shell_syntax(self) -> None:
-        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True)
-        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True)
+        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_post_reboot_rejects_unknown_or_extra_arguments(self) -> None:
         for argv in ([""], ["--first_open"], ["--first-open", "extra"], ["--bogus"]):
@@ -28,6 +30,8 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(POST_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
             self.assertIn("usage:", proc.stderr)
@@ -38,6 +42,8 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(EMERGENCY_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
 
@@ -91,10 +97,18 @@ class RebootScriptOfflineTests(unittest.TestCase):
             copy = td / "emergency_reboot_copy.sh"
             copy.write_text(script)
             env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            # A background runner can pass SIG_IGN through exec. Restore
+            # terminal interrupt handling in the child before sh starts.
+            run_copy = [
+                sys.executable, "-c",
+                "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                "os.execlp('sh', 'sh', *sys.argv[1:])",
+                str(copy), "--confirm",
+            ]
             for send_signal in (os.kill, os.killpg):
                 sleep_started.unlink(missing_ok=True)
                 with subprocess.Popen(
-                    ["sh", str(copy), "--confirm"],
+                    run_copy,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -151,7 +165,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexec /bin/sleep 15\n"
             )
             with subprocess.Popen(
-                ["sh", str(copy), "--confirm"],
+                run_copy,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

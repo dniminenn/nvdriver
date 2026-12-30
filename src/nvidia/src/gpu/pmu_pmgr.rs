@@ -62,11 +62,32 @@ pub const PMU_IDLE_CTRL_IDLE: u32 = 0x0000_0001;
 pub const PMU_IDLE_CTRL_BUSY: u32 = 0x0000_0002;
 pub const PMU_IDLE_CTRL_ALWAYS: u32 = 0x0000_0003;
 
-/// Exact GV100 `IDLE_MASK` bits from `_nv050374rm` (`0x6a5c190`):
-/// - bit 0 (`0x0000_0001`): GR / Compute busy
-/// - bit 7 (`0x0000_0080`) | bit 29 (`0x2000_0000`): FB / LTC memory busy
-pub const IDLE_MASK_GR: u32 = 0x0000_0001;
-pub const IDLE_MASK_FB: u32 = 0x2000_0080;
+/// Second and third mask word of an idle counter: `0x10aa34 + 8 * i` and `0x10a840 + 4 * i`.
+pub const PMU_IDLE_MASK_1_BASE: u32 = 0x0010_aa34;
+pub const PMU_IDLE_MASK_1_STRIDE: u32 = 8;
+pub const PMU_IDLE_MASK_2_BASE: u32 = 0x0010_a840;
+pub const PMU_IDLE_MASK_2_STRIDE: u32 = 4;
+
+/// Stock's GV100 mask for the compute counter: GR (bit 0) and the copy engines. Three functions
+/// write one word each (`_nv050376rm`, `_nv050377rm`, `_nv050379rm`; `Perf` HAL slot `0x158`), and
+/// a V100 trace of stock has the same three words. envytools (GT215 names) calls bits 19..21 of
+/// the first word PCOPY0..2; that they mean the same on GV100, and that the other two words are
+/// PCOPY3..8, is an inference from the count of nine engines.
+pub const IDLE_MASK_GR: u32 = 0x0038_0001;
+pub const IDLE_MASK_1_GR: u32 = 0x0070_0000;
+pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
+/// Bit 7 is FB / LTC memory busy, and stock's GV100 memory counter has nothing else. Bit 29 (PCIe)
+/// must stay out: this counter has to read zero before an HBM PLL write, and the driver's own
+/// register accesses are PCIe traffic (about 500,000 counts a second on an idle V100).
+pub const IDLE_MASK_FB: u32 = 0x80;
+
+/// Idle counter and mask of NVDEC, NVENC0, NVENC1 and NVENC2. The masks and the NVENC counters are
+/// stock's for GV100 (`_nv050376rm`, `_nv050454rm`; which engine has which: `_nv050822rm`), and a
+/// V100 trace of stock has the same. Stock has NVDEC on counter 0, which is the total here, so it is
+/// on 3. Counter 4 is not used: stock has the FB alone on it.
+pub const VIDEO_IDLE: [(u32, u32); 4] = [(3, 0x20), (6, 0x2_0000), (5, 0x40_0000), (7, 0x8000)];
+/// Time between two samples of the idle counters, in microseconds.
+pub const IDLE_SAMPLE_PERIOD_US: u32 = 1_000_000;
 
 /// Parsed summary of a single VBIOS `BIT 'P'` `P[10]` Power Device entry (v2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +359,35 @@ impl IdlePstateGovernor {
         activity_seen: bool,
         idle_ndiv: u16,
         active_ndiv: u16,
+        apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            true,
+            apply_clock,
+        )
+    }
+
+    /// Variant of [`Self::tick_with_clock`] that separates immediate lock/wake reconciliation
+    /// from 1 Hz elapsed-second accounting. When `advance_elapsed_sec` is `false` (e.g. an
+    /// out-of-cadence clock-lock update on a 200 ms tick), wakes from `LowPower` and live
+    /// `idle_ndiv` updates while already in `LowPower` apply immediately, but `idle_secs`
+    /// and `total_idle_secs` do not advance and an `Active` GPU does not enter `LowPower` early.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_clock_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
         mut apply_clock: F,
     ) -> Option<IdlePstateMode> {
         if !enabled || gpu_util_pct > 0 || activity_seen {
@@ -353,10 +403,11 @@ impl IdlePstateGovernor {
             }
             return None;
         }
-        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
-        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
-            self.total_idle_secs = self.total_idle_secs.saturating_add(1);
+            if advance_elapsed_sec {
+                self.idle_secs = self.idle_secs.saturating_add(1);
+                self.total_idle_secs = self.total_idle_secs.saturating_add(1);
+            }
             if self.applied_idle_ndiv != Some(idle_ndiv) {
                 if apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
                     self.applied_idle_ndiv = Some(idle_ndiv);
@@ -369,6 +420,11 @@ impl IdlePstateGovernor {
             }
             return None;
         }
+        if !advance_elapsed_sec {
+            return None;
+        }
+        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
+        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.idle_secs >= threshold {
             if !apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
                 return None;
@@ -398,16 +454,45 @@ impl IdlePstateGovernor {
         idle_ndiv: u16,
         active_ndiv: u16,
         live_ndiv: Option<&mut u16>,
-        mut apply_clock: F,
+        apply_clock: F,
     ) -> Option<IdlePstateMode> {
-        let mut written = None;
-        let transition = self.tick_with_clock(
+        self.tick_tracking_live_ndiv_paced(
             enabled,
             delay_secs,
             gpu_util_pct,
             activity_seen,
             idle_ndiv,
             active_ndiv,
+            true,
+            live_ndiv,
+            apply_clock,
+        )
+    }
+
+    /// [`Self::tick_tracking_live_ndiv`] with explicit 1 Hz elapsed-second pacing
+    /// (`advance_elapsed_sec`), delegating to [`Self::tick_with_clock_paced`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_tracking_live_ndiv_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
+        live_ndiv: Option<&mut u16>,
+        mut apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        let mut written = None;
+        let transition = self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            advance_elapsed_sec,
             |mode, ndiv| {
                 let ok = apply_clock(mode, ndiv);
                 if ok {
@@ -469,8 +554,7 @@ pub fn build_pmgr_load_rpc(patch_mask: u32) -> [u8; RPC_SIZE_PMGR_LOAD] {
     rpc[0] = 0x00;
     rpc[1] = UNIT_PMGR;
     rpc[2] = FUNC_PMGR_LOAD;
-    let b = patch_mask.to_le_bytes();
-    rpc[0x10..0x14].copy_from_slice(&b);
+    crate::le::idx::put_u32(&mut rpc, 0x10, patch_mask);
     rpc
 }
 
@@ -519,7 +603,7 @@ pub fn parse_pwr_channel_status(
 
 /// Configures GV100 hardware PMU idle counters 0 (total), 1 (GR/compute), and 2 (FB/memory).
 ///
-/// Matches `_nv050374rm` (`0x6a5c190`) and `_nv050960rm` (`0x6a5c670`) exactly.
+/// The compute counter has stock's three GV100 mask words, in stock's order.
 pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     // Counter 0: total reference cycles (always counting).
     let _ = regs.write32(PMU_IDLE_MASK_BASE, 0);
@@ -528,6 +612,14 @@ pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
 
     // Counter 1: GR / Compute busy cycles.
     let _ = regs.write32(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE, IDLE_MASK_GR);
+    let _ = regs.write32(
+        PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE,
+        IDLE_MASK_1_GR,
+    );
+    let _ = regs.write32(
+        PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE,
+        IDLE_MASK_2_GR,
+    );
     let _ = regs.write32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE, PMU_IDLE_CTRL_BUSY);
     let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
 
@@ -540,16 +632,144 @@ pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     );
 }
 
+/// Starts the idle counters of the video engines that this GPU has (`VIDEO_IDLE` order).
+///
+/// Stock writes a second and a third mask word only for its compute counter, and on GV100 that is
+/// counter 3 (`0x10aa4c`, `0x10a84c`). Here counter 3 is NVDEC. The words are cleared, so that
+/// values that stock left there cannot add copy engine work to a video counter.
+pub fn init_video_idle_counters<R: RegisterIo>(regs: &mut R, present: [bool; 4]) {
+    for ((i, mask), present) in VIDEO_IDLE.into_iter().zip(present) {
+        let at = i * PMU_IDLE_STRIDE;
+        let _ = regs.write32(PMU_IDLE_MASK_BASE + at, if present { mask } else { 0 });
+        let _ = regs.write32(PMU_IDLE_MASK_1_BASE + i * PMU_IDLE_MASK_1_STRIDE, 0);
+        let _ = regs.write32(PMU_IDLE_MASK_2_BASE + i * PMU_IDLE_MASK_2_STRIDE, 0);
+        let _ = regs.write32(PMU_IDLE_CTRL_BASE + at, PMU_IDLE_CTRL_BUSY);
+        let _ = regs.write32(PMU_IDLE_COUNT_BASE + at, PMU_IDLE_COUNT_RESET);
+    }
+}
+
+/// Busy percentage of the video engines in the last sample; `None` = not measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoUtil {
+    pub encoder: Option<u32>,
+    pub decoder: Option<u32>,
+}
+
+/// One 1 Hz sample of the idle counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwUtil {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+    pub video: VideoUtil,
+}
+
+/// Reads the video counters against counter 0, without a reset. As in stock (`_nv014883rm`) the
+/// encoder value is the mean of the NVENC engines. An engine with mask 0 (absent, see
+/// [`init_video_idle_counters`]) is left out. If the reading of another one fails, there is no
+/// encoder value: the mean of the rest would look like a full measurement.
+pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
+    let total = match regs.read32(PMU_IDLE_COUNT_BASE) {
+        Ok(raw) if !is_bad_read(raw) => (raw & PMU_IDLE_COUNT_MASK) / 100,
+        _ => 0,
+    };
+    if total == 0 {
+        return VideoUtil::default();
+    }
+    // `Ok(None)`: the GPU does not have the engine. `Err`: its reading failed.
+    let mut busy = |engine: usize| -> Result<Option<u32>, ()> {
+        let (counter, mask) = VIDEO_IDLE[engine];
+        let at = counter * PMU_IDLE_STRIDE;
+        match regs.read32(PMU_IDLE_MASK_BASE + at) {
+            Ok(0) => return Ok(None),
+            Ok(word) if word == mask => {}
+            _ => return Err(()),
+        }
+        match regs.read32(PMU_IDLE_COUNT_BASE + at) {
+            Ok(raw) if !is_bad_read(raw) => {
+                Ok(Some(((raw & PMU_IDLE_COUNT_MASK) / total).min(100)))
+            }
+            _ => Err(()),
+        }
+    };
+    let decoder = busy(0).unwrap_or(None);
+    let mut mean = || {
+        let (mut sum, mut engines) = (0, 0);
+        for engine in 1..VIDEO_IDLE.len() {
+            if let Some(pct) = busy(engine)? {
+                sum += pct;
+                engines += 1;
+            }
+        }
+        Ok::<_, ()>((engines != 0).then(|| sum / engines))
+    };
+    VideoUtil {
+        encoder: mean().unwrap_or(None),
+        decoder,
+    }
+}
+
 #[inline]
 const fn is_bad_read(val: u32) -> bool {
     val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
-///
-/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
-/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
-pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+/// Graphics/copy busy time since the last read from counter 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyWatch(Option<u32>);
+impl Default for BusyWatch {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+impl BusyWatch {
+    const COUNTS_PER_US: u32 = 540; // 540 MHz counter (112.2M counts in 208 ms on two Quadros).
+    /// Microseconds worked (>= 1 if any). Failed reads return a full tick and drop the baseline.
+    pub fn work_us_since_last<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
+        let now = match regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) {
+            Ok(raw) if !is_bad_read(raw) => raw & PMU_IDLE_COUNT_MASK,
+            _ => {
+                self.0 = None;
+                return super::thermal_power::TickPace::NORMAL_TICK_US;
+            }
+        };
+        let Some(prev) = self.0.replace(now) else {
+            return 0;
+        };
+        (now - if now < prev { 0 } else { prev }).div_ceil(Self::COUNTS_PER_US)
+    }
+    /// Collects busy time since the last read, then resets the hardware idle counters.
+    pub fn reset_hw_idle_counters<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
+        let extra = self.work_us_since_last(regs);
+        if reset_hw_idle_counters(regs) {
+            self.0 = Some(0);
+        }
+        extra
+    }
+}
+
+/// Raw + percentage sample of GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwIdleSample {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+    pub raw_gr_busy: u32,
+    pub raw_fb_busy: u32,
+}
+
+impl HwIdleSample {
+    /// True only when both raw hardware busy cycle counters were strictly zero across the
+    /// entire sampling window (never relying on `< 1%` integer truncation).
+    #[inline]
+    pub const fn is_strictly_idle(self) -> bool {
+        self.raw_gr_busy == 0 && self.raw_fb_busy == 0
+    }
+}
+
+/// Reads GV100 hardware PMU idle counters (raw busy counts and rounded percentages)
+/// **without** resetting them. Callers performing a quiescence-gated operation can defer
+/// [`reset_hw_idle_counters`] until after the gated write so no busy cycles are lost in
+/// a read-to-reset blind window.
+pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
     let raw_total = regs.read32(PMU_IDLE_COUNT_BASE).ok()?;
     let raw_gr = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE).ok()?;
     let raw_fb = regs
@@ -558,23 +778,68 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
     if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
         return None;
     }
-
-    // Reset all three counters for the next 1 Hz window (`_nv050960rm`).
-    let _ = regs.write32(PMU_IDLE_COUNT_BASE, PMU_IDLE_COUNT_RESET);
-    let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
-    let _ = regs.write32(
-        PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE,
-        PMU_IDLE_COUNT_RESET,
-    );
-
     let total = raw_total & PMU_IDLE_COUNT_MASK;
     let denom = total / 100;
     if denom == 0 {
         return None;
     }
-    let gr_pct = ((raw_gr & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    let fb_pct = ((raw_fb & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    Some((gr_pct, fb_pct))
+    let raw_gr_busy = raw_gr & PMU_IDLE_COUNT_MASK;
+    let raw_fb_busy = raw_fb & PMU_IDLE_COUNT_MASK;
+    let gpu_pct = (raw_gr_busy / denom).min(100);
+    let mem_pct = (raw_fb_busy / denom).min(100);
+    Some(HwIdleSample {
+        gpu_pct,
+        mem_pct,
+        raw_gr_busy,
+        raw_fb_busy,
+    })
+}
+
+/// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), 2 (FB) and the video counters for
+/// the next 1 Hz window. Returns whether counter 1's reset succeeded.
+pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> bool {
+    let mut gr_ok = false;
+    for i in (0..3).chain(VIDEO_IDLE.map(|(counter, _)| counter)) {
+        let res = regs.write32(
+            PMU_IDLE_COUNT_BASE + i * PMU_IDLE_STRIDE,
+            PMU_IDLE_COUNT_RESET,
+        );
+        gr_ok |= i == 1 && res.is_ok();
+    }
+    gr_ok
+}
+
+/// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
+/// and resets them for the next interval.
+///
+/// Returns `None` if counters are uninitialized/inaccessible or total cycles `< 100`.
+pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
+    let sample = peek_hw_idle_counters(regs)?;
+    reset_hw_idle_counters(regs);
+    Some(sample)
+}
+
+/// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
+/// zero busy cycles since the last counter reset.
+pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
+    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+        return false;
+    }
+    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+}
+
+/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
+///
+/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
+/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
+pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+    sample_hw_idle_counters(regs).map(|s| (s.gpu_pct, s.mem_pct))
 }
 
 #[cfg(test)]
@@ -682,6 +947,187 @@ mod tests {
             regs.map[&(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)],
             PMU_IDLE_COUNT_RESET
         );
+    }
+
+    /// A counter counts while one of the signals in its three mask words is busy. That is the
+    /// model of this test, not a hardware result.
+    struct MaskedBusyRegs {
+        map: BTreeMap<u32, u32>,
+        signals: [u32; 3],
+    }
+
+    impl RegisterIo for MaskedBusyRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let i = match offset {
+                PMU_IDLE_COUNT_BASE => return Ok(1_000_000),
+                0x10_a518 | 0x10_a528 | 0x10_a538 | 0x10_a558 | 0x10_a568 | 0x10_a578 => {
+                    (offset - PMU_IDLE_COUNT_BASE) / 0x10
+                }
+                _ => return Ok(*self.map.get(&offset).unwrap_or(&0)),
+            };
+            let words = [0x10_a504 + 0x10 * i, 0x10_aa34 + 8 * i, 0x10_a840 + 4 * i];
+            let busy = words
+                .iter()
+                .zip(self.signals)
+                .any(|(reg, signal)| self.map.get(reg).unwrap_or(&0) & signal != 0);
+            Ok(if busy { 1_000_000 } else { 0 })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.map.insert(offset, value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gv100_compute_counter_has_the_three_mask_words_of_stock() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        init_hw_idle_counters(&mut regs);
+        // Stock's counter 3 in a V100 trace: 0x10a534, 0x10aa4c, 0x10a84c. Here it is counter 1.
+        assert_eq!(regs.map[&0x10_a514], 0x0038_0001);
+        assert_eq!(regs.map[&0x10_aa3c], 0x0070_0000);
+        assert_eq!(regs.map[&0x10_a844], 0x0000_0007);
+    }
+
+    /// Masks: written by stock's `_nv050379rm` for a GV100, and by stock in a V100 trace. Means:
+    /// replies of stock's `0x20802087` handler for the same percentages per engine. Both run offline.
+    #[test]
+    fn gv100_video_counters_measure_as_stock() {
+        let regs = || MockRegs {
+            map: BTreeMap::new(),
+        };
+        let mut started = regs();
+        init_video_idle_counters(&mut started, [true; 4]);
+        for (at, mask) in [
+            (0x10_a534, 0x20),
+            (0x10_a564, 0x2_0000),
+            (0x10_a554, 0x40_0000),
+            (0x10_a574, 0x8000),
+        ] {
+            assert_eq!(started.map[&at], mask);
+            assert_eq!(started.map[&(at + 8)] & 3, 2, "counts while busy");
+        }
+        let fb_alone = 0x10_a544..0x10_a550;
+        assert_eq!(started.map.range(fb_alone.clone()).count(), 0);
+        let sample = |regs: &mut MockRegs, pct: [u32; 4]| {
+            regs.map.insert(0x10_a508, 1_000_000);
+            for (at, pct) in [0x10_a538, 0x10_a568, 0x10_a558, 0x10_a578].iter().zip(pct) {
+                regs.map.insert(*at, pct * 10_000);
+            }
+            let video = peek_video_idle_counters(regs);
+            (video.decoder, video.encoder)
+        };
+        for (pct, decoder, encoder) in [
+            ([42, 10, 20, 30], 42, 20),
+            ([100, 100, 0, 0], 100, 33),
+            ([0, 1, 1, 0], 0, 0),
+            ([7, 99, 100, 100], 7, 99),
+        ] {
+            assert_eq!(
+                sample(&mut started, pct),
+                (Some(decoder), Some(encoder)),
+                "{pct:?}"
+            );
+        }
+        // An engine that the GPU does not have is no part of the mean.
+        let mut one = regs();
+        init_video_idle_counters(&mut one, [false, true, false, false]);
+        assert_eq!(sample(&mut one, [5, 60, 0, 0]), (None, Some(60)));
+        // One failed NVENC reading (count or mask): no encoder value, not the mean of the others.
+        for at in [
+            0x10_a568, 0x10_a558, 0x10_a578, 0x10_a564, 0x10_a554, 0x10_a574,
+        ] {
+            let good = started.map.insert(at, 0xbadf_1100).unwrap();
+            let video = peek_video_idle_counters(&mut started);
+            assert_eq!((video.decoder, video.encoder), (Some(7), None), "{at:#x}");
+            started.map.insert(at, good);
+        }
+        // No setup, no elapsed time or a failed read: no value.
+        assert_eq!(sample(&mut regs(), [5; 4]), (None, None));
+        started.map.insert(0x10_a538, 0xbadf_1100);
+        assert_eq!(peek_video_idle_counters(&mut started).decoder, None);
+        reset_hw_idle_counters(&mut started);
+        for at in [0x10_a538, 0x10_a558, 0x10_a568, 0x10_a578] {
+            assert_eq!(started.map[&at], 0x8000_0000);
+        }
+        assert_eq!(started.map.range(fb_alone).count(), 0);
+        assert_eq!(peek_video_idle_counters(&mut started), VideoUtil::default());
+    }
+
+    #[test]
+    fn work_since_last_is_found_also_across_a_reset() {
+        let map = BTreeMap::new();
+        let (mut r, mut w) = (MockRegs { map }, BusyWatch::default());
+        let step = |r: &mut MockRegs, w: &mut BusyWatch, c| {
+            *r.map.entry(0x10_a528).or_insert(0) += 9;
+            r.map.insert(0x10_a518, c);
+            w.work_us_since_last(r)
+        };
+        let a = [0x8000_0000, 486_000, 486_000, 0x8000_0000, 486_000, 3];
+        let b = [3, 0xbadf_1100, u32::MAX, 108_000_000, 108_000_540];
+        assert_eq!(a.map(|c| step(&mut r, &mut w, c)), [0, 900, 0, 0, 900, 1]);
+        let r2 = b.map(|c| step(&mut r, &mut w, c));
+        assert_eq!(r2, [0, 200_000, 200_000, 0, 1]);
+        r.map.insert(0x10_a518, 108_027_540);
+        assert_eq!(w.reset_hw_idle_counters(&mut r), 50);
+        assert_eq!(r.map[&0x10_a518], PMU_IDLE_COUNT_RESET);
+        assert_eq!(step(&mut r, &mut w, 5_400), 10);
+        struct Fail<'a>(&'a mut MockRegs);
+        impl RegisterIo for Fail<'_> {
+            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                self.0.read32(o)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                Err(NvStatus(1))
+            }
+        }
+        r.map.insert(0x10_a518, 64_800_000);
+        assert_eq!(w.reset_hw_idle_counters(&mut Fail(&mut r)), 119_990);
+        let r3 = [64_800_000, 64_802_700].map(|c| step(&mut r, &mut w, c));
+        assert_eq!(r3, [0, 5]);
+    }
+
+    #[test]
+    fn mask_words_that_stock_left_do_not_count_as_video_work() {
+        // Stock's compute counter 3 in a V100 trace, and the same words on counters 5 to 7.
+        let left = [(0x10_aa4c, 0x10_a84c), (0x10_aa5c, 0x10_a854)]
+            .into_iter()
+            .chain([(0x10_aa64, 0x10_a858), (0x10_aa6c, 0x10_a85c)]);
+        let mut regs = MaskedBusyRegs {
+            map: left.flat_map(|(a, b)| [(a, 0x70_0000), (b, 7)]).collect(),
+            // Only copy engines are busy.
+            signals: [0x38_0000, 0x70_0000, 7],
+        };
+        init_video_idle_counters(&mut regs, [true; 4]);
+        let idle = VideoUtil {
+            encoder: Some(0),
+            decoder: Some(0),
+        };
+        assert_eq!(peek_video_idle_counters(&mut regs), idle);
+    }
+
+    #[test]
+    fn a_long_copy_on_any_engine_does_not_step_down() {
+        let engines = (19..22)
+            .map(|bit| [1 << bit, 0, 0])
+            .chain((20..23).map(|bit| [0, 1 << bit, 0]))
+            .chain((0..3).map(|bit| [0, 0, 1 << bit]));
+        for signals in engines.chain([[0; 3]]) {
+            let mut regs = MaskedBusyRegs {
+                map: BTreeMap::new(),
+                signals,
+            };
+            init_hw_idle_counters(&mut regs);
+            let mut gov = IdlePstateGovernor::new();
+            for _ in 0..8 {
+                let sample = sample_hw_idle_counters(&mut regs).unwrap();
+                let _ = gov.tick(true, 5, sample.gpu_pct);
+            }
+            // Only the card with no busy engine steps down after the 5 s delay.
+            let low = gov.mode() == IdlePstateMode::LowPower;
+            assert_eq!(low, signals == [0; 3], "{signals:x?}");
+        }
     }
 
     #[test]
@@ -796,5 +1242,122 @@ mod tests {
         assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
         // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
         assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
+    }
+
+    #[test]
+    fn lock_reconcile_without_elapsed_second_does_not_inflate_idle_counters() {
+        let mut gov = IdlePstateGovernor::new();
+        let mut live = 190u16;
+        let mut applied = std::vec::Vec::new();
+
+        // Repeated out-of-cadence lock updates while Active must NOT advance idle_secs or enter LowPower.
+        for _ in 0..10 {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    40,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(gov.total_idle_secs(), 0);
+        assert!(applied.is_empty());
+
+        // True 1 Hz ticks enter LowPower after 5 seconds.
+        for s in 1..=5 {
+            let res = gov.tick_tracking_live_ndiv_paced(
+                true,
+                5,
+                0,
+                false,
+                40,
+                190,
+                true,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            );
+            assert_eq!(
+                res,
+                if s == 5 {
+                    Some(IdlePstateMode::LowPower)
+                } else {
+                    None
+                }
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::LowPower);
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(live, 40);
+
+        // Out-of-cadence lock updates in LowPower re-apply changed idle_ndiv without inflating counters.
+        for target in [60u16, 48, 60] {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    target,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(gov.current_idle_secs(), 5);
+        assert_eq!(live, 60);
+
+        // A high-floor lock (`enabled = false`) still wakes immediately off-cadence.
+        assert_eq!(
+            gov.tick_tracking_live_ndiv_paced(
+                false,
+                5,
+                0,
+                false,
+                60,
+                160,
+                false,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            ),
+            Some(IdlePstateMode::Active)
+        );
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(live, 160);
+        assert_eq!(
+            applied.as_slice(),
+            &[
+                (IdlePstateMode::LowPower, 40),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::LowPower, 48),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::Active, 160),
+            ]
+        );
     }
 }

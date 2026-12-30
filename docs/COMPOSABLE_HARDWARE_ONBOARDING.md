@@ -4,6 +4,9 @@
 This does not imply support for a new GPU. The combined host fixture accompanies this qualification contribution. Physical
 validation remains separate.
 
+Use the [contributor map](GENERATION_CONTRIBUTOR_MAP.md) to find existing
+implementation families and the review responsibilities for each integration area.
+
 ## 1. Identify what changed
 
 Use the actual BOOT42 identity, implementation/revision, PCI device/subsystem,
@@ -21,6 +24,69 @@ a marketing name or assume that equal class IDs mean equal behavior.
 * Audit actual engine presence (FIFO/caps), firmware interfaces, resource
   ownership and lifecycle dependencies. Record the applicable upstream source,
   original evidence and unresolved behavior. Keep unaffected implementations.
+
+### Compare reference candidates before choosing a baseline chip
+
+For an unfamiliar discrete chip, retain an extracted review-only database
+inside the checkout's ignored target directory. Use exact original-source
+identities; do not infer them from product names. Replace `EXACT_BASELINE_COMMIT`
+with the full 40-character lowercase commit SHA from this nvdriver repository.
+The commit must be available locally and contain `abi/hardware/chip-tuples.json`,
+`abi/hardware/product-matrix.json`, and `abi/hardware/pci-blacklist.json`.
+Supply the original source tree separately via `--root`:
+
+```sh
+mkdir -p target/reference-selection &&
+python3 tools/gmc_class_db.py --root /path/to/open-gpu-source \
+  --review-only --chip GA102 --chip GB202 --chip GB203 --chip GB205 \
+  > target/reference-selection/class-db.json &&
+python3 tools/generation_integration.py rank \
+  --base EXACT_BASELINE_COMMIT --target 1b:3 \
+  --database target/reference-selection/class-db.json
+```
+
+The report compares the target with every other extracted identity present
+in the pinned baseline discrete-chip inventory. It orders references by
+the number of added plus removed class rows (multiset difference, retaining
+duplicates), then exact ordered equality, then BOOT42 identity for stable
+ties. It records baseline and database digests, source release, shared row
+counts, missing inventory coverage, and unknown engine kinds. Baseline
+inventory membership is **not** runtime admission. Missing class coverage
+is not evidence of absent hardware.
+
+An empty `references` list means there was no other extracted identity in
+the baseline inventory to compare. `baseline_discrete_identities_not_in_database`
+counts baseline identities missing from the extraction; zero means complete
+identity coverage, even if there were no other identities to compare.
+Zeros inside a reference entry describe a comparison that actually ran:
+`shared_rows: 0` means no overlap, and zero added and removed rows mean equal
+row multisets. Neither establishes interface compatibility.
+
+Inspect the shortlist and actual firmware, register layouts, engine semantics,
+resource ownership and lifecycle evidence before choosing a reference.
+Use the existing `init`, `observe` and `check` workflow with the explicitly
+chosen reference. Pass the ranking report's `baseline_commit` to `init --base`,
+the chosen entry's `reference_chip` to `init --reference`, and the report's
+`target_chip` to `init --target`. The chip fields use the full lowercase
+hexadecimal BOOT42 `ARCH:IMPL` tuple, which distinguishes implementations
+within an architecture. It does not distinguish revisions or boards that
+share the tuple; retain those details in the hardware evidence.
+Use the same class database for `observe` (compare its SHA-256 with the
+report's `evidence.sha256`). `observe` checks the plan and the database it
+receives; it does not read the ranking report or flag a different baseline
+from the one used for ranking. If the baseline or database changes, rerun
+`rank` before relying on the shortlist.
+Ranking never fills reuse decisions, selects providers,
+renders contracts, changes allowlists or permits GPU operations.
+
+In an offline trial using original source 620.73.04 (source commit
+a4b95f6a2db0bba10ccaccef79190a3c18dcf14a), the GB203 target shared 165 of
+169 rows with GB205 (4 additions, 0 removals) and 169 with GB202
+(0 additions, 5 removals). Among the extracted reference subset, GA102 and
+GA104 tied for lowest multiset difference against GR100 (102 shared,
+67 added, 26 removed). Both targets retained unknown ENG_SEC2 metadata.
+These are observed class-list differences, not compatibility findings,
+measured real-generation engineering savings or qualification.
 
 ## 2. Describe only verified interfaces
 
@@ -69,8 +135,9 @@ resource management and fault/rollback behavior implemented.
 
 ## 4. Reproduce the host demonstration
 
-With the qualification contribution applied, run these read-only/offline tests with build
-outputs on the development storage device:
+With the qualification contribution applied, run these offline checks from
+the repository root, with build outputs on the development storage device.
+The Python discovery path `tests/offline` is relative to that root:
 
 ```sh
 cargo fmt --all -- --check
@@ -78,8 +145,11 @@ cargo test -p nv-rs-core --test composed_future_chip --locked
 cargo test -p nv-rs-core --lib gpu::class_list_gmc::tests --locked
 cargo test -p nv-rs-core --lib gpu::engine_set::tests --locked
 cargo clippy -p nv-rs-core --lib --tests --locked -- -D warnings
-python3 -B -m unittest discover -s tests/offline -p 'test_qualify_composable_hardware.py'
+python3 -B tests/offline/test_qualify_composable_hardware.py
 ```
+
+The Python command runs the qualification test file directly so a missing
+file fails instead of reporting a successful run with zero tests.
 
 The combined fixture `src/nvidia/tests/composed_future_chip.rs` exercises the
 existing class list, manifest, EngineSet and dispatcher with simulated callbacks.

@@ -8,6 +8,8 @@
 //! CMP 100-210), readback verification, and automatic rollback on failure.
 //!
 //! Hardware register map & safety invariants derived from `FBR-RAM-Downloader` (`v100-unlock`, MIT).
+use crate::fifo::load::SCHEDULING_DISABLE;
+use crate::gpu::legacy_hal::{fifo::ptop_runlist_mask, mmu_v1::NV_PTOP_DEVICE_INFO_BASE};
 use crate::gpu::registers::RegisterIo;
 
 /// `NV_PMC_BOOT_0` chip-ID canary register (`0x000000`).
@@ -366,31 +368,44 @@ fn program_coeff(
     program_coeff_with_fallback(io, coeff, None, delay_us)
 }
 
+enum ProgramCoeffErr {
+    PreWriteBusy,
+    Survey(HbmSurveyFault),
+    WriteOrLock,
+}
+
 /// Like [`program_coeff`], but when `fallback_mask` is `Some(non_zero)` (rollback / teardown
 /// restore of a previously surveyed card), a transient read failure on the static floorsweep
 /// fuses falls back to the cached silicon mask rather than blocking the baseline restore.
-/// The `PMC_BOOT_0` canary is still strictly enforced before any write.
-fn program_coeff_with_fallback(
-    io: &mut impl RegisterIo,
+/// The `PMC_BOOT_0` canary is still strictly enforced before any write, and `pre_write_ok`
+/// runs immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is written.
+fn program_coeff_guarded<R: RegisterIo>(
+    io: &mut R,
     coeff: HbmCoeff,
     fallback_mask: Option<u16>,
+    mut pre_write_ok: impl FnMut(&mut R) -> bool,
     mut delay_us: impl FnMut(u32),
-) -> Result<u32, Option<HbmSurveyFault>> {
-    canary_fault(io).map_err(Some)?;
+) -> Result<u32, ProgramCoeffErr> {
+    canary_fault(io).map_err(ProgramCoeffErr::Survey)?;
     // Resolved before the write: a card whose enabled partitions cannot be told is not written,
     // unless a rollback/restore already holds the silicon's verified floorsweep mask.
     let enabled = match gv100_enabled_fbpa_mask_checked(io) {
         Ok(mask) => mask,
         Err(fault) => match fallback_mask.filter(|&m| m != 0) {
             Some(cached) => cached,
-            None => return Err(Some(fault)),
+            None => return Err(ProgramCoeffErr::Survey(fault)),
         },
     };
-    io.write32(HBMPLL_COEFF_MC, coeff.0).map_err(|_| None)?;
+    if !pre_write_ok(io) {
+        return Err(ProgramCoeffErr::PreWriteBusy);
+    }
+    io.write32(HBMPLL_COEFF_MC, coeff.0)
+        .map_err(|_| ProgramCoeffErr::WriteOrLock)?;
     // Post-write PRI probe on the first enabled partition; partition 0 may be fused off (#399).
-    safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize)).ok_or(None)?;
+    safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize))
+        .ok_or(ProgramCoeffErr::WriteOrLock)?;
     if !check_canary(io) {
-        return Err(None);
+        return Err(ProgramCoeffErr::WriteOrLock);
     }
     let mut elapsed_us = 0u32;
     for _ in 0..LOCK_TIMEOUT_POLLS {
@@ -410,13 +425,25 @@ fn program_coeff_with_fallback(
         if all_locked {
             return match survey_gv100_hbm_with_fallback(io, fallback_mask) {
                 Ok(confirmed) if confirmed == coeff => Ok(elapsed_us),
-                _ => Err(None),
+                _ => Err(ProgramCoeffErr::WriteOrLock),
             };
         }
         delay_us(LOCK_POLL_US);
         elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
     }
-    Err(None)
+    Err(ProgramCoeffErr::WriteOrLock)
+}
+
+fn program_coeff_with_fallback(
+    io: &mut impl RegisterIo,
+    coeff: HbmCoeff,
+    fallback_mask: Option<u16>,
+    delay_us: impl FnMut(u32),
+) -> Result<u32, Option<HbmSurveyFault>> {
+    program_coeff_guarded(io, coeff, fallback_mask, |_| true, delay_us).map_err(|err| match err {
+        ProgramCoeffErr::Survey(f) => Some(f),
+        ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
+    })
 }
 
 /// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
@@ -517,6 +544,93 @@ fn set_gv100_hbm_ndiv_noted(
     set_gv100_hbm_ndiv_noted_with_fallback(io, target_ndiv, None, delay_us)
 }
 
+/// Phase of a guarded live `HBMPLL_COEFF_MC` write.
+///
+/// Both phases require strict GPU quiescence (`NV_PGRAPH_STATUS == 0`, zero raw GR/FB busy
+/// cycles, no RMAPI activity). Callers may additionally gate [`HbmWritePhase::Target`] on
+/// unchanged operator policy and instability epoch so a stale raise never commits after a
+/// concurrent sysfs replacement or memory fault, while allowing [`HbmWritePhase::Rollback`]
+/// to restore the known-good previous coefficient whenever the GPU is quiescent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbmWritePhase {
+    Target,
+    Rollback,
+}
+
+/// Like [`set_gv100_hbm_ndiv_noted_with_fallback`], returning `None` if `pre_write_ok`
+/// rejects the target write immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is touched.
+/// The third tuple element is `Some(from)` when a failed target write could not roll back
+/// immediately because live GPU traffic arrived during the lock poll, allowing the caller
+/// to retry verified rollback on the next quiescent tick.
+fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
+    io: &mut R,
+    target_ndiv: u8,
+    fallback_mask: Option<u16>,
+    mut pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
+    mut delay_us: impl FnMut(u32),
+) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>, Option<HbmCoeff>)> {
+    if target_ndiv == 0 {
+        return Some((HbmUnlockStatus::Skipped, None, None));
+    }
+    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+    let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
+        Ok(surveyed) => surveyed,
+        Err(fault) => return Some((HbmUnlockStatus::FailedRolledBack, Some(fault), None)),
+    };
+    if from.mdiv() != STOCK_MDIV
+        || from.pldiv() != STOCK_PLDIV
+        || from.ndiv() < MIN_STOCK_NDIV
+        || from.ndiv() > MAX_SAFE_NDIV
+    {
+        return Some((HbmUnlockStatus::Skipped, None, None));
+    }
+    if from.ndiv() == target {
+        return Some((
+            HbmUnlockStatus::AlreadyAtOrAbove { current: from },
+            None,
+            None,
+        ));
+    }
+    let to = from.with_ndiv(target);
+    let write_fallback = fallback_mask.map(|_| enabled);
+    match program_coeff_guarded(
+        io,
+        to,
+        write_fallback,
+        |io| pre_write_ok(io, HbmWritePhase::Target),
+        &mut delay_us,
+    ) {
+        Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None, None)),
+        Err(ProgramCoeffErr::PreWriteBusy) => None,
+        // Pre-write canary or floorsweep-mask refusal before the target write: nothing was
+        // written to `HBMPLL_COEFF_MC`, so skip the unnecessary rollback and preserve the
+        // existing refusal information without risking an unverified rollback write.
+        Err(ProgramCoeffErr::Survey(refused)) => {
+            Some((HbmUnlockStatus::FailedRolledBack, Some(refused), None))
+        }
+        // Keep the rollback write under the quiescence gate so a lock/readback failure
+        // never writes `HBMPLL_COEFF_MC` into live traffic; if activity arrived during the
+        // lock poll or rollback fails to lock/verify, report `FailedUnverified` AND return
+        // `Some(from)` so the deferred controller retries verified rollback on the next
+        // strictly quiescent tick.
+        Err(ProgramCoeffErr::WriteOrLock) => {
+            match program_coeff_guarded(
+                io,
+                from,
+                Some(enabled),
+                |io| pre_write_ok(io, HbmWritePhase::Rollback),
+                &mut delay_us,
+            ) {
+                // Return `Some(from)` alongside `FailedRolledBack` so `step_to_guarded` can
+                // queue the exact pre-step coefficient (not `self.baseline`) if the follow-up
+                // session survey fails and transitions to `ClockUnknown`.
+                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, None, Some(from))),
+                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, None, Some(from))),
+            }
+        }
+    }
+}
+
 /// Like [`set_gv100_hbm_ndiv_noted`], but when `fallback_mask` is `Some(non_zero)` (used for
 /// downward safety steps — live ECC backoff or sysfs return to baseline — on an already
 /// surveyed card), a transient read failure on the static floorsweep fuses falls back to the
@@ -525,47 +639,59 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
     fallback_mask: Option<u16>,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
-    if target_ndiv == 0 {
-        return (HbmUnlockStatus::Skipped, None);
-    }
-    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
-    let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
-        Ok(surveyed) => surveyed,
-        Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
+    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, |_, _| true, delay_us)
+        .map_or((HbmUnlockStatus::Skipped, None), |(st, fault, _)| {
+            (st, fault)
+        })
+}
+
+/// What [`pause_gv100_runlists`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunlistPause {
+    /// The runlists of the card. `None`: its device table could not be read, nothing was done.
+    pub runlists: Option<u32>,
+    /// The bits this call set, which its owner has to clear again. `None`: nothing written.
+    pub added: Option<u32>,
+    /// The last word read from the register, `None` when that read failed.
+    pub readback: Option<u32>,
+    /// All runlists of the card read back as paused.
+    pub paused: bool,
+}
+
+/// Pauses scheduling on all runlists of the card and leaves bits that others set alone. The
+/// register holds no bit without a runlist (13 on GV100), so the mask comes from the card's
+/// device table. The bits are read back, because the caller changes the memory PLL next: a runlist
+/// that is still scheduled could start work on a memory clock that is changing.
+/// stock divergence SD-192.
+pub fn pause_gv100_runlists(io: &mut impl RegisterIo) -> RunlistPause {
+    let mut pause = RunlistPause {
+        runlists: None,
+        added: None,
+        readback: None,
+        paused: false,
     };
-    if from.mdiv() != STOCK_MDIV
-        || from.pldiv() != STOCK_PLDIV
-        || from.ndiv() < MIN_STOCK_NDIV
-        || from.ndiv() > MAX_SAFE_NDIV
-    {
-        return (HbmUnlockStatus::Skipped, None);
-    }
-    if from.ndiv() == target {
-        return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
-    }
-    let to = from.with_ndiv(target);
-    let write_fallback = fallback_mask.map(|_| enabled);
-    match program_coeff_with_fallback(io, to, write_fallback, &mut delay_us) {
-        Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
-        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
-        // so skip rollback instead of issuing an unnecessary write that could fail.
-        Err(Some(refused))
-            if matches!(
-                refused.kind,
-                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
-            ) =>
-        {
-            (HbmUnlockStatus::FailedRolledBack, Some(refused))
+    let table = (0..64).map(|i| NV_PTOP_DEVICE_INFO_BASE + i * 4);
+    let Some(runlists) = ptop_runlist_mask(table.map(|off| io.read32(off).unwrap_or(u32::MAX)))
+    else {
+        return pause;
+    };
+    pause.runlists = Some(runlists);
+    pause.readback = safe_read(io, SCHEDULING_DISABLE);
+    let Some(prev) = pause.readback else {
+        return pause;
+    };
+    let added = runlists & !prev;
+    if added != 0 {
+        if io.write32(SCHEDULING_DISABLE, prev | added).is_err() {
+            return pause;
         }
-        // The rollback runs otherwise; a canary refusal before the target write is kept so
-        // a verified rollback of a target that was never written is not logged as one.
-        Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
-            Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
-            Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
-        },
+        pause.readback = safe_read(io, SCHEDULING_DISABLE);
     }
+    pause.added = Some(added);
+    pause.paused = pause.readback.is_some_and(|v| v & runlists == runlists);
+    pause
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -589,6 +715,27 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
         i += 1;
     }
     None
+}
+
+/// The surveyed factory NDIV. Use the Tesla V100 default when no baseline was available.
+const fn backoff_floor_ndiv(baseline_ndiv: u8) -> u8 {
+    if baseline_ndiv != 0 {
+        baseline_ndiv
+    } else {
+        STOCK_V100_NDIV
+    }
+}
+
+/// The rung a single instability signal steps down to: the ladder, then the card's own floor.
+const fn next_backoff_ndiv(active_ndiv: u8, baseline_ndiv: u8) -> Option<u8> {
+    let floor = backoff_floor_ndiv(baseline_ndiv);
+    if active_ndiv <= floor {
+        return None;
+    }
+    match next_lower_hbm_ndiv(active_ndiv) {
+        Some(rung) if rung > floor => Some(rung),
+        _ => Some(floor),
+    }
 }
 
 /// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
@@ -645,25 +792,43 @@ impl HbmAutoBackoff {
         }
     }
 
-    /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
-    /// SBE/DBE, or ECC poison Xid) occurs.
-    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
-    pub fn on_instability(&mut self) -> Option<u8> {
-        if self.active_ndiv <= STOCK_V100_NDIV {
+    /// Called when an uncorrectable FBPA DRAM double-bit error (DBE) occurs at an unlocked
+    /// clock (#1538): immediately disqualifies unlocked HBM2 clocks for the remainder of the
+    /// session by stepping straight back to the stock baseline NDIV and locking `ceiling_ndiv`
+    /// there so passive polling cannot re-raise it.
+    pub fn on_dbe_disqualify(&mut self, baseline_ndiv: u8) -> Option<u8> {
+        let floor = backoff_floor_ndiv(baseline_ndiv);
+        if self.active_ndiv <= floor {
+            self.ceiling_ndiv = self.ceiling_ndiv.min(floor);
             return None;
         }
-        let next = next_lower_hbm_ndiv(self.active_ndiv)?;
+        self.active_ndiv = floor;
+        self.ceiling_ndiv = floor;
+        self.backoff_count = self.backoff_count.saturating_add(1);
+        Some(floor)
+    }
+
+    /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
+    /// SBE/DBE, or ECC poison Xid) occurs.
+    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung, the
+    /// last one being the card's own `baseline_ndiv` (63 on a Quadro GV100, below the ladder).
+    pub fn on_instability(&mut self, baseline_ndiv: u8) -> Option<u8> {
+        let next = next_backoff_ndiv(self.active_ndiv, baseline_ndiv)?;
         self.active_ndiv = next;
         self.ceiling_ndiv = next;
         self.backoff_count = self.backoff_count.saturating_add(1);
         Some(next)
     }
 
+    fn user_request_unchanged(&self, requested_ndiv: u8) -> bool {
+        requested_ndiv == self.user_ndiv
+    }
+
     /// Polls `v100_hbm_ndiv` when no explicit sysfs write event was observed.
     /// Returns `Some(target)` only when the value differs from the last applied `user_ndiv`
     /// so automatic backoffs are preserved across polling ticks.
     pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
-        if requested_ndiv == self.user_ndiv {
+        if self.user_request_unchanged(requested_ndiv) {
             return None;
         }
         self.on_user_write(requested_ndiv)
@@ -674,12 +839,12 @@ impl HbmAutoBackoff {
     /// after an adaptive backoff re-applies `target` and restores `ceiling_ndiv` whenever
     /// `target != active_ndiv`.
     pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
+        let target = user_target_ndiv(requested_ndiv, STOCK_V100_NDIV);
+        self.apply_user_target(requested_ndiv, target)
+    }
+
+    fn apply_user_target(&mut self, requested_ndiv: u8, target: u8) -> Option<u8> {
         self.user_ndiv = requested_ndiv;
-        let target = if requested_ndiv == 0 {
-            STOCK_V100_NDIV
-        } else {
-            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
-        };
         self.ceiling_ndiv = target;
         if target != self.active_ndiv {
             self.active_ndiv = target;
@@ -703,27 +868,90 @@ pub const FBPA_ECC_SUBP_STRIDE: u32 = 4;
 pub const FBPA_ECC_STATUS_OFF: u32 = 0x0478;
 pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0480;
 pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
+const FBPA_ECC_STATUS_SEC_OVERFLOW: u32 = 1 << 17;
+const FBPA_ECC_STATUS_DED_OVERFLOW: u32 = 1 << 18;
 
-/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
-/// GV100 FBPA hardware ECC counters are 16-bit saturating (`& 0xffff`).
+/// Live snapshot of GV100/Pascal BAR0 FBPA DRAM ECC counters across all 16 partitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbpaEccSnapshot {
     pub total_sbe: u64,
     pub total_dbe: u64,
-    pub per_fbpa_sbe: [u16; FBPA_COUNT],
-    pub per_fbpa_dbe: [u16; FBPA_COUNT],
+    pub per_fbpa_sbe: [u64; FBPA_COUNT],
+    pub per_fbpa_dbe: [u64; FBPA_COUNT],
+    pub per_subp_sbe: SubpDbe,
+    pub per_subp_dbe: SubpDbe,
     pub valid_partitions: u32,
+    /// Bit `2 * i + s`: subpartition `s` (`0..2`) of partition `i` read cleanly. The partition number is physical, as in stock.
+    pub valid_subp_mask: u32,
 }
 
+/// Double-bit (or single-bit) count of each subpartition, by partition.
+pub type SubpDbe = [[u64; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT];
+
 impl FbpaEccSnapshot {
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
             total_sbe: 0,
             total_dbe: 0,
-            per_fbpa_sbe: [0; FBPA_COUNT],
-            per_fbpa_dbe: [0; FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_sbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_dbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_sbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_dbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
             valid_partitions: 0,
+            valid_subp_mask: 0,
         }
+    }
+
+    /// The subpartitions (bits as in `valid_subp_mask`) whose double-bit count is above `known`, which then takes this
+    /// poll's counts, except for a subpartition that was not read. No address is known (stock divergence SD-112).
+    pub fn take_risen_dbe(&self, known: &mut SubpDbe) -> u32 {
+        self.take_dbe_increases(known).0
+    }
+
+    /// Updates the readable DBE baselines and returns the locations and sum of positive deltas.
+    pub fn take_dbe_increases(&self, known: &mut SubpDbe) -> (u32, u64) {
+        self.take_ecc_increases(&self.per_subp_dbe, known, false)
+    }
+
+    /// Updates the readable SBE baselines and reports whether at least one counter rose.
+    pub fn take_sbe_increase(&self, known: &mut SubpDbe) -> bool {
+        self.take_ecc_increases(&self.per_subp_sbe, known, false).0 != 0
+    }
+
+    /// Fill only counters that were unreadable at the first startup sample.
+    pub fn seed_missing_baselines(&self, dbe: &mut SubpDbe, sbe: &mut SubpDbe) {
+        self.take_ecc_increases(&self.per_subp_dbe, dbe, true);
+        self.take_ecc_increases(&self.per_subp_sbe, sbe, true);
+    }
+
+    // u64::MAX denotes no prior reading. A first valid count replaces it without a delta.
+    fn take_ecc_increases(
+        &self,
+        counts: &SubpDbe,
+        known: &mut SubpDbe,
+        seed_only: bool,
+    ) -> (u32, u64) {
+        let mut risen = 0;
+        let mut delta = 0;
+        for (i, (now, known)) in counts.iter().zip(known).enumerate() {
+            for (s, (now, known)) in now.iter().zip(known).enumerate() {
+                let bit = 1u32 << (2 * i + s);
+                if self.valid_subp_mask & bit != 0 && (!seed_only || *known == u64::MAX) {
+                    if *now > *known {
+                        risen |= bit;
+                        delta += *now - *known;
+                    }
+                    *known = *now;
+                }
+            }
+        }
+        (risen, delta)
     }
 }
 
@@ -732,22 +960,31 @@ fn is_valid_bar0_word(v: u32) -> bool {
     v != 0xffff_ffff && (v >> 20) != 0xbad
 }
 
+/// The count as in stock: the whole word, plus 2^32 when the `overflow` bit is set in the status word. This driver never
+/// clears that bit, so a second overflow makes the count fall by 2^32 (stock divergence SD-120).
+fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
+    u64::from(word) + (u64::from(status & overflow != 0) << 32)
+}
+
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
-/// Floorswept or `0xbadf` partitions are skipped safely.
+/// Floorswept or `0xbadf` partitions are skipped safely and excluded from `valid_subp_mask`.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
-    let mut snap = FbpaEccSnapshot {
-        total_sbe: 0,
-        total_dbe: 0,
-        per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
-        per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
-        valid_partitions: 0,
-    };
+    poll_fbpa_ecc_partitions(io, 0xffff)
+}
+
+/// Polls the FBPA ECC partitions selected by `partition_mask` (bit `i` = partition `i`)
+/// across both subpartitions (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -> FbpaEccSnapshot {
+    let mut snap = FbpaEccSnapshot::zero();
     for i in 0..FBPA_COUNT {
+        if (partition_mask & (1u16 << i)) == 0 {
+            continue;
+        }
         let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
         let mut part_valid = false;
-        let mut part_sbe = 0u16;
-        let mut part_dbe = 0u16;
+        let mut part_sbe = 0u64;
+        let mut part_dbe = 0u64;
         for s in 0..FBPA_ECC_SUBPARTITIONS {
             let subp = s * FBPA_ECC_SUBP_STRIDE;
             let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
@@ -766,15 +1003,19 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
                 continue;
             }
             part_valid = true;
-            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
-            part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
-            part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
+            let sbe = fbpa_ecc_count(sec, status, FBPA_ECC_STATUS_SEC_OVERFLOW);
+            let ded = fbpa_ecc_count(ded, status, FBPA_ECC_STATUS_DED_OVERFLOW);
+            snap.per_subp_sbe[i][s as usize] = sbe;
+            snap.per_subp_dbe[i][s as usize] = ded;
+            part_sbe += sbe;
+            part_dbe += ded;
+            snap.valid_subp_mask |= 1 << (2 * i + s as usize);
         }
         if part_valid {
             snap.per_fbpa_sbe[i] = part_sbe;
             snap.per_fbpa_dbe[i] = part_dbe;
-            snap.total_sbe = snap.total_sbe.saturating_add(u64::from(part_sbe));
-            snap.total_dbe = snap.total_dbe.saturating_add(u64::from(part_dbe));
+            snap.total_sbe = snap.total_sbe.saturating_add(part_sbe);
+            snap.total_dbe = snap.total_dbe.saturating_add(part_dbe);
             snap.valid_partitions += 1;
         }
     }
@@ -789,6 +1030,8 @@ pub enum HbmSessionState {
     SurveyFailed,
     RolledBack,
     ClockUnknown,
+    /// See [`HbmSession::refuse_unconfirmed_precharge`].
+    PrechargeUnconfirmed,
 }
 
 /// Safe HBM2 clock management session combining verified baseline survey/restore
@@ -809,6 +1052,7 @@ pub struct HbmSession {
     /// Enabled FBPA partition mask cached from the baseline survey so a transient fuse-read
     /// glitch at teardown cannot block restoring the card to `baseline`.
     pub enabled_fbpa_mask: Option<u16>,
+    backoff_floor_limit: u8,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -840,11 +1084,14 @@ pub enum HbmOutcome {
     /// Request ignored because an earlier failure left the session write-inhibited.
     WriteInhibited = 7,
     /// PLL did not lock or read back at the target and the rollback was verified, but the
-    /// survey after it failed; live clock unknown.
+    /// survey after it failed (at a start: two of them); live clock unknown.
     RolledBackSurveyLost = 8,
     /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
     /// clock untouched. Says nothing about the PLL coefficient.
     CanaryFailed = 9,
+    /// The PMU did not confirm the precharge time before the start; clock untouched, and
+    /// writes stay inhibited.
+    PrechargeUnconfirmed = 10,
 }
 
 impl HbmSession {
@@ -869,6 +1116,7 @@ impl HbmSession {
                         survey_fault: Some(fault),
                         target_ndiv,
                         enabled_fbpa_mask: None,
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -876,7 +1124,7 @@ impl HbmSession {
         };
         let mut backoff = HbmAutoBackoff::new(base.ndiv());
         backoff.user_ndiv = target_ndiv;
-        let (st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
+        let (mut st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
                 backoff.active_ndiv = to.ndiv();
@@ -889,6 +1137,7 @@ impl HbmSession {
                         survey_fault: None,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -904,6 +1153,7 @@ impl HbmSession {
                         survey_fault: None,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -917,18 +1167,32 @@ impl HbmSession {
                     survey_fault: fault,
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
+                    backoff_floor_limit: STOCK_V100_NDIV,
                 },
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let after = survey_gv100_hbm_checked(io);
+                let mut after = survey_gv100_hbm_checked(io);
+                if fault.is_none() && after.is_err() {
+                    // The unlock read the rollback back. A single bad read after it must not
+                    // refuse the start, so look once more before the clock counts as unknown.
+                    delay_us(LOCK_POLL_US);
+                    after = survey_gv100_hbm_with_fallback(io, Some(enabled_mask)).or(after);
+                }
                 let (state, khz, survey_fault) = match (fault, after) {
                     // Refused before the target write: not a rollback, whatever the survey after says.
                     (Some(refused), Ok(cur)) => {
                         (HbmSessionState::SurveyFailed, cur.khz(), Some(refused))
                     }
                     (Some(refused), Err(_)) => (HbmSessionState::SurveyFailed, 0, Some(refused)),
-                    (None, Ok(cur)) => (HbmSessionState::RolledBack, cur.khz(), None),
+                    (None, Ok(cur)) if cur == base => {
+                        (HbmSessionState::RolledBack, cur.khz(), None)
+                    }
+                    // The rollback did not last: the partitions now agree on another clock.
+                    (None, Ok(_)) => {
+                        st = HbmUnlockStatus::FailedUnverified { from: base };
+                        (HbmSessionState::ClockUnknown, 0, None)
+                    }
                     // Rollback verified by the unlock, then lost sight of the clock.
                     (None, Err(lost)) => (HbmSessionState::ClockUnknown, 0, Some(lost)),
                 };
@@ -941,6 +1205,7 @@ impl HbmSession {
                         survey_fault,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -954,10 +1219,19 @@ impl HbmSession {
                     survey_fault: fault,
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
+                    backoff_floor_limit: STOCK_V100_NDIV,
                 },
                 st,
             ),
         }
+    }
+
+    /// Leaves the memory clock alone until the next bring-up, at teardown too: the PMU did not
+    /// confirm the script that sets the precharge time, so it may still hold the memory traffic
+    /// stopped (stock divergence SD-193).
+    pub const fn refuse_unconfirmed_precharge(&mut self) {
+        self.state = HbmSessionState::PrechargeUnconfirmed;
+        self.baseline = None;
     }
 
     #[inline]
@@ -965,11 +1239,76 @@ impl HbmSession {
         !matches!(self.state, HbmSessionState::Ready)
     }
 
+    /// Sets the highest believable factory floor from checked PCI product identity.
+    /// A surveyed clock can be a stranded override after a rebind or reload.
+    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
+        const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
+        self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
+            MAX_SAFE_NDIV
+        } else {
+            STOCK_V100_NDIV
+        };
+    }
+
+    const fn backoff_baseline_ndiv(&self) -> u8 {
+        let baseline = self.baseline_or_stock_ndiv();
+        if baseline > self.backoff_floor_limit {
+            self.backoff_floor_limit
+        } else {
+            baseline
+        }
+    }
+
+    /// Returns `true` iff this session has a verified HBM clock (neither currently in
+    /// `ClockUnknown` nor carrying an inherited `ClockUnknown` fault without a fresh
+    /// verified survey/restore).
+    #[inline]
+    pub const fn is_clock_verified(&self, inherited_clock_unknown: bool) -> bool {
+        !matches!(self.state, HbmSessionState::ClockUnknown)
+            && (!inherited_clock_unknown || self.current_khz != 0)
+    }
+
+    /// Re-surveys the HBM2 PLL when a fresh runtime inherited `ClockUnknown` from a prior
+    /// runtime teardown and its startup survey failed (`SurveyFailed`, `current_khz == 0`).
+    /// Performs read-only survey checks; once the transient fault clears, populates
+    /// `baseline`/`current_khz` while keeping writes inhibited (`RolledBack`) so the caller
+    /// can release any retained PFIFO pause. `PrechargeUnconfirmed` stays as it is and gets
+    /// no `baseline`, which the teardown would write back.
+    pub fn resurvey_inherited_unknown(&mut self, io: &mut impl RegisterIo) -> bool {
+        let precharge_unconfirmed = self.state == HbmSessionState::PrechargeUnconfirmed;
+        if !(precharge_unconfirmed || self.state == HbmSessionState::SurveyFailed)
+            || self.current_khz != 0
+        {
+            return false;
+        }
+        match survey_gv100_hbm_checked_with_mask(io) {
+            Ok((cur, enabled_mask)) => {
+                if !precharge_unconfirmed {
+                    self.state = HbmSessionState::RolledBack;
+                    self.baseline.get_or_insert(cur);
+                }
+                self.current_khz = cur.khz();
+                self.backoff.active_ndiv = cur.ndiv();
+                self.backoff.ceiling_ndiv = cur.ndiv();
+                self.survey_fault = None;
+                self.enabled_fbpa_mask = Some(enabled_mask);
+                true
+            }
+            Err(fault) => {
+                self.survey_fault = Some(fault);
+                false
+            }
+        }
+    }
+
     /// Classifies `status` — as just returned by [`HbmSession::begin`], [`HbmSession::step_to`]
     /// or one of the `on_*` steps of this session — for the kernel log. `Disabled` is
     /// reserved for a start or step whose effective target was zero: a refused baseline
     /// restoration (`v100_hbm_ndiv = 0`) is classified by its actual skip reason.
     pub const fn outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
+        if matches!(self.state, HbmSessionState::PrechargeUnconfirmed) {
+            return HbmOutcome::PrechargeUnconfirmed;
+        }
         match status {
             HbmUnlockStatus::Unlocked { .. } => HbmOutcome::Unlocked,
             HbmUnlockStatus::AlreadyAtOrAbove { .. } => HbmOutcome::AlreadyAtTarget,
@@ -979,7 +1318,9 @@ impl HbmSession {
                 // `FailedRolledBack` means the rollback itself was verified (an unverified
                 // one is `FailedUnverified`); the clock was lost by the survey after it.
                 HbmSessionState::ClockUnknown => HbmOutcome::RolledBackSurveyLost,
-                HbmSessionState::Ready | HbmSessionState::RolledBack => HbmOutcome::RolledBack,
+                HbmSessionState::Ready
+                | HbmSessionState::RolledBack
+                | HbmSessionState::PrechargeUnconfirmed => HbmOutcome::RolledBack,
             },
             HbmUnlockStatus::Skipped => {
                 if self.write_inhibited() {
@@ -995,18 +1336,49 @@ impl HbmSession {
         }
     }
 
+    /// The surveyed baseline NDIV, or the Tesla default when the survey gave none.
+    const fn baseline_or_stock_ndiv(&self) -> u8 {
+        match self.baseline {
+            Some(base) => base.ndiv(),
+            None => STOCK_V100_NDIV,
+        }
+    }
+
     /// Programs a new NDIV target if not write-inhibited. On lock failure, rolls back
     /// and inhibits further writes (`RolledBack` or `ClockUnknown`).
     pub fn step_to(
         &mut self,
         io: &mut impl RegisterIo,
         target_ndiv: u8,
-        mut delay_us: impl FnMut(u32),
+        delay_us: impl FnMut(u32),
     ) -> HbmUnlockStatus {
+        self.step_with_backoff(io, target_ndiv, self.backoff, delay_us)
+    }
+
+    fn step_with_backoff(
+        &mut self,
+        io: &mut impl RegisterIo,
+        target_ndiv: u8,
+        saved_backoff: HbmAutoBackoff,
+        delay_us: impl FnMut(u32),
+    ) -> HbmUnlockStatus {
+        self.step_to_guarded(io, target_ndiv, saved_backoff, |_, _| true, delay_us)
+            .map_or(HbmUnlockStatus::Skipped, |(st, _)| st)
+    }
+
+    /// Like [`Self::step_to`], returning `None` without mutating session state if
+    /// `pre_write_ok` rejects the target write right before `HBMPLL_COEFF_MC` (`0x98BC98`).
+    fn step_to_guarded<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        target_ndiv: u8,
+        saved_backoff: HbmAutoBackoff,
+        pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
+        mut delay_us: impl FnMut(u32),
+    ) -> Option<(HbmUnlockStatus, Option<HbmCoeff>)> {
         if self.write_inhibited() {
-            return HbmUnlockStatus::Skipped;
+            return Some((HbmUnlockStatus::Skipped, None));
         }
-        self.target_ndiv = target_ndiv;
         // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
         // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
         // elevated clock can always be lowered while the GPU stays in service. Upward steps
@@ -1019,12 +1391,14 @@ impl HbmSession {
                 None
             }
         });
-        let (st, fault) = set_gv100_hbm_ndiv_noted_with_fallback(
+        let (st, fault, deferred_rollback) = set_gv100_hbm_ndiv_guarded(
             io,
             target_ndiv,
             downward_fallback,
+            pre_write_ok,
             &mut delay_us,
-        );
+        )?;
+        self.target_ndiv = target_ndiv;
         self.survey_fault = fault;
         match st {
             HbmUnlockStatus::Unlocked { to, .. } => {
@@ -1063,9 +1437,81 @@ impl HbmSession {
                 self.state = HbmSessionState::ClockUnknown;
                 self.current_khz = 0;
             }
-            HbmUnlockStatus::Skipped => {}
+            HbmUnlockStatus::Skipped => {
+                // Consume the observed request without committing its tentative clock or backoff.
+                self.backoff = HbmAutoBackoff {
+                    user_ndiv: self.backoff.user_ndiv,
+                    ..saved_backoff
+                };
+            }
         }
-        st
+        let queued_rollback = if self.state == HbmSessionState::ClockUnknown {
+            deferred_rollback
+        } else {
+            None
+        };
+        Some((st, queued_rollback))
+    }
+
+    /// Retries a deferred rollback to `from` on a later strictly quiescent tick after an
+    /// earlier lock/readback failure could not roll back immediately due to live traffic.
+    ///
+    /// Returns `None` if `pre_write_ok` still observes traffic right before writing
+    /// `HBMPLL_COEFF_MC` (caller keeps retrying on later quiet ticks). On verified restore,
+    /// transitions `ClockUnknown -> RolledBack` with verified `current_khz` while keeping
+    /// writes inhibited.
+    fn retry_quiesced_rollback<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        from: HbmCoeff,
+        mut pre_write_ok: impl FnMut(&mut R) -> bool,
+        mut delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        match program_coeff_guarded(
+            io,
+            from,
+            self.enabled_fbpa_mask,
+            &mut pre_write_ok,
+            &mut delay_us,
+        ) {
+            Err(ProgramCoeffErr::PreWriteBusy) => None,
+            Ok(_) => {
+                self.target_ndiv = from.ndiv();
+                match survey_gv100_hbm_with_fallback(io, self.enabled_fbpa_mask) {
+                    Ok(cur) if cur.ndiv() == from.ndiv() => {
+                        self.state = HbmSessionState::RolledBack;
+                        self.current_khz = cur.khz();
+                        self.backoff.active_ndiv = cur.ndiv();
+                        self.survey_fault = None;
+                        Some(HbmUnlockStatus::FailedRolledBack)
+                    }
+                    Ok(_) => {
+                        self.state = HbmSessionState::ClockUnknown;
+                        self.current_khz = 0;
+                        self.survey_fault = None;
+                        Some(HbmUnlockStatus::FailedUnverified { from })
+                    }
+                    Err(lost) => {
+                        self.state = HbmSessionState::ClockUnknown;
+                        self.current_khz = 0;
+                        self.survey_fault = Some(lost);
+                        Some(HbmUnlockStatus::FailedRolledBack)
+                    }
+                }
+            }
+            Err(ProgramCoeffErr::Survey(fault)) => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.survey_fault = Some(fault);
+                Some(HbmUnlockStatus::FailedUnverified { from })
+            }
+            Err(ProgramCoeffErr::WriteOrLock) => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.survey_fault = None;
+                Some(HbmUnlockStatus::FailedUnverified { from })
+            }
+        }
     }
 
     /// Steps down one rung on instability (CE timeout / ECC error / RC fault).
@@ -1077,8 +1523,9 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let next = self.backoff.on_instability()?;
-        Some(self.step_to(io, next, delay_us))
+        let saved_backoff = self.backoff;
+        let next = self.backoff.on_instability(self.backoff_baseline_ndiv())?;
+        Some(self.step_with_backoff(io, next, saved_backoff, delay_us))
     }
 
     /// Polls `v100_hbm_ndiv` when no explicit sysfs write generation change occurred.
@@ -1089,18 +1536,10 @@ impl HbmSession {
         requested_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> Option<HbmUnlockStatus> {
-        if self.write_inhibited() {
+        if self.backoff.user_request_unchanged(requested_ndiv) {
             return None;
         }
-        let mut target = self.backoff.on_user_request(requested_ndiv)?;
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                self.backoff.active_ndiv = target;
-            }
-        }
-        Some(self.step_to(io, target, delay_us))
+        self.on_user_write(io, requested_ndiv, delay_us)
     }
 
     /// Applies an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260),
@@ -1114,20 +1553,10 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                self.backoff.user_ndiv = 0;
-                let target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                if target == self.backoff.active_ndiv {
-                    return None;
-                }
-                self.backoff.active_ndiv = target;
-                return Some(self.step_to(io, target, delay_us));
-            }
-        }
-        let target = self.backoff.on_user_write(requested_ndiv)?;
-        Some(self.step_to(io, target, delay_us))
+        let target = effective_user_target_ndiv(requested_ndiv, self);
+        let saved_backoff = self.backoff;
+        let target = self.backoff.apply_user_target(requested_ndiv, target)?;
+        Some(self.step_with_backoff(io, target, saved_backoff, delay_us))
     }
 
     /// Restores the verified baseline HBM2 PLL coefficient on teardown and verifies readback.
@@ -1145,6 +1574,7 @@ impl HbmSession {
         }
         match survey_gv100_hbm_with_fallback(io, self.enabled_fbpa_mask) {
             Ok(cur) if cur.ndiv() == base.ndiv() => {
+                self.state = HbmSessionState::RolledBack;
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
                 self.survey_fault = None;
@@ -1166,7 +1596,605 @@ impl HbmSession {
     }
 }
 
-fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+/// Checks whether GV100 graphics and framebuffer/memory engines are strictly quiescent
+/// before attempting a live `HBMPLL_COEFF_MC` (`0x98BC98`) write.
+///
+/// Requires strictly zero raw GR and FB busy cycle counts (`HwIdleSample::is_strictly_idle`,
+/// never relying on `< 1%` percentage truncation), no RMAPI activity in the tick, and
+/// `NV_PGRAPH_STATUS == 0`.
+pub fn is_gv100_engines_idle(
+    io: &mut impl RegisterIo,
+    hw_idle: Option<crate::gpu::pmu_pmgr::HwIdleSample>,
+    activity_seen: bool,
+) -> bool {
+    if activity_seen {
+        return false;
+    }
+    if !hw_idle.is_some_and(|s| s.is_strictly_idle()) {
+        return false;
+    }
+    is_gv100_pre_write_quiescent(io)
+}
+
+/// Immediate pre-write quiescence check executed right before `HBMPLL_COEFF_MC` (`0x98BC98`)
+/// is written, after the 16-FBPA survey completes: confirms `NV_PGRAPH_STATUS == 0` and
+/// strictly zero GR/FB busy cycles since the tick's counter reset so a channel doorbell
+/// arriving during the survey aborts the PLL write cleanly.
+pub fn is_gv100_pre_write_quiescent(io: &mut impl RegisterIo) -> bool {
+    safe_read(io, crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS) == Some(0)
+        && crate::gpu::pmu_pmgr::hw_idle_counters_zero(io)
+}
+
+/// Outcome of a quiescence-gated live HBM2 step produced by [`HbmDeferredStep::poll_and_apply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmDeferredOutcome {
+    pub status: HbmUnlockStatus,
+    pub backoff_reason_mask: u32,
+    pub requested_ndiv: u8,
+    pub write_inhibited_user_write: bool,
+}
+
+/// Maximum number of failed quiescent rollback verification attempts before giving up and
+/// leaving the session write-inhibited in [`HbmSessionState::ClockUnknown`].
+pub const MAX_DEFERRED_ROLLBACK_RETRIES: u8 = 3;
+
+/// Maximum 1 Hz ticks an SBE/scrub adaptive HBM2 backoff may wait for organic GPU idle
+/// before the runtime thread actively pauses `NV_PFIFO_SCHED_DISABLE` to drain and step down
+/// (#1538). Uncorrectable DBEs never wait (`dbe_urgent == true` triggers immediate quiesce).
+pub const MAX_SBE_DEFER_TICKS: u16 = 5;
+
+/// Coalesces and defers live GV100 HBM2 PLL changes (adaptive ECC backoff and sysfs
+/// `v100_hbm_ndiv` writes) until the GPU is quiescent so `HBMPLL_COEFF_MC` (`0x98BC98`)
+/// is never written mid-workload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HbmDeferredStep {
+    pub pending_user_ndiv: Option<u8>,
+    pub pending_user_explicit: bool,
+    /// Normalized effective NDIV of an upward sysfs request cancelled by fresh ECC
+    /// instability; suppressed from passive re-queuing until an explicit write or a change
+    /// to a different effective NDIV occurs.
+    pub suppressed_effective_ndiv: Option<u8>,
+    pub pending_backoff: bool,
+    refused_backoff_ndiv: Option<u8>,
+    pub pending_backoff_reasons: u32,
+    /// Consecutive busy 1 Hz ticks spent waiting for organic idle while `pending_backoff`
+    /// is queued (#1538).
+    pub pending_backoff_ticks: u16,
+    /// True when an uncorrectable DRAM DBE (or ECC poison Xid) triggered `pending_backoff`:
+    /// bypasses the organic-idle wait and reverts directly to stock baseline NDIV (#1538).
+    pub dbe_urgent: bool,
+    /// Previous known-good coefficient awaiting verified rollback on the next strictly
+    /// quiescent tick after an earlier target-write lock/readback failure could not roll
+    /// back immediately because live GPU traffic arrived during the lock poll.
+    pub pending_rollback: Option<HbmCoeff>,
+    /// Number of failed quiescent rollback verification attempts consumed for `pending_rollback`.
+    pub pending_rollback_retries: u8,
+    /// Last active-quiesce abort reason (`0` = none) for rate-limited warning diagnostics (#2062).
+    pub last_quiesce_abort_reason: u32,
+    /// Consecutive ticks an active-quiesce backoff attempt aborted with the current reason.
+    pub quiesce_abort_streak: u32,
+}
+
+/// Reason an active-quiesce GV100 HBM2 backoff attempt aborted without reprogramming the PLL (#2062).
+/// Discriminants are shared with `nv_rs_hbm_clock_quiesce_abort_log` in `kernel-open/nvidia/gpu_owner.c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HbmQuiesceAbortReason {
+    /// A previous unconfirmed PFIFO scheduler hold is still pending recovery.
+    SchedHeld = 1,
+    /// `reserve_hbm_instability_slot` could not reserve a tracking slot.
+    InstabilitySlotBusy = 2,
+    /// `nv_rs_rmapi_node_trylock` was contended by another RMAPI caller.
+    RmapiLockBusy = 3,
+    /// `NV_PFIFO_SCHED_DISABLE` (`0x2630`) could not be written/verified.
+    SchedDisableFailed = 4,
+    /// `NV_PGRAPH_STATUS` did not drain to 0 within the bounded wait (50 ms SBE / 250 ms DBE).
+    PgraphDrainTimeout = 5,
+    /// Pre-write quiescence check (busy counters, activity epoch, or concurrent sysfs/ECC change) rejected the write.
+    PreWriteBusy = 6,
+    /// `NV_PGRAPH_STATUS` read failed (MMIO error, PRI fault `0xbadf_xxxx`, or `0xffff_ffff` bus loss) before draining.
+    PgraphStatusReadFailed = 7,
+}
+
+/// Emit a warning immediately on the first abort (or reason change) and every N repeated ticks.
+pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
+
+#[inline]
+const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
+    user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv())
+}
+
+const fn user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
+    if requested_ndiv == 0 {
+        baseline_ndiv
+    } else if requested_ndiv < MIN_STOCK_NDIV {
+        MIN_STOCK_NDIV
+    } else if requested_ndiv > MAX_SAFE_NDIV {
+        MAX_SAFE_NDIV
+    } else {
+        requested_ndiv
+    }
+}
+
+#[inline]
+const fn required_backoff_target(session: &HbmSession, dbe_urgent: bool) -> Option<u8> {
+    let baseline_ndiv = session.backoff_baseline_ndiv();
+    if dbe_urgent {
+        let floor = backoff_floor_ndiv(baseline_ndiv);
+        if session.backoff.active_ndiv > floor {
+            Some(floor)
+        } else {
+            None
+        }
+    } else {
+        next_backoff_ndiv(session.backoff.active_ndiv, baseline_ndiv)
+    }
+}
+
+#[inline]
+const fn satisfies_pending_backoff(
+    session: &HbmSession,
+    dbe_urgent: bool,
+    effective_ndiv: u8,
+) -> bool {
+    if effective_ndiv >= session.backoff.active_ndiv {
+        return false;
+    }
+    match required_backoff_target(session, dbe_urgent) {
+        Some(target) => effective_ndiv <= target,
+        None => true,
+    }
+}
+
+impl HbmDeferredStep {
+    pub const fn new() -> Self {
+        Self {
+            pending_user_ndiv: None,
+            pending_user_explicit: false,
+            suppressed_effective_ndiv: None,
+            pending_backoff: false,
+            refused_backoff_ndiv: None,
+            pending_backoff_reasons: 0,
+            pending_backoff_ticks: 0,
+            dbe_urgent: false,
+            pending_rollback: None,
+            pending_rollback_retries: 0,
+            last_quiesce_abort_reason: 0,
+            quiesce_abort_streak: 0,
+        }
+    }
+
+    /// Records a failed active-quiesce attempt and returns `Some(streak)` when a rate-limited
+    /// warning should be logged (first failure, reason change, or every
+    /// [`QUIESCE_ABORT_LOG_INTERVAL_TICKS`] consecutive ticks).
+    pub fn record_quiesce_abort(&mut self, reason: HbmQuiesceAbortReason) -> Option<u32> {
+        let code = reason as u32;
+        if self.last_quiesce_abort_reason != code {
+            self.last_quiesce_abort_reason = code;
+            self.quiesce_abort_streak = 1;
+            return Some(1);
+        }
+        self.quiesce_abort_streak = self.quiesce_abort_streak.saturating_add(1);
+        if self
+            .quiesce_abort_streak
+            .is_multiple_of(QUIESCE_ABORT_LOG_INTERVAL_TICKS)
+        {
+            Some(self.quiesce_abort_streak)
+        } else {
+            None
+        }
+    }
+
+    /// Clears the active-quiesce abort streak once a step completes or active quiesce is no longer needed.
+    pub fn clear_quiesce_abort(&mut self) {
+        self.last_quiesce_abort_reason = 0;
+        self.quiesce_abort_streak = 0;
+    }
+
+    /// Returns `true` when applying pending work will touch HBMPLL hardware (deferred
+    /// rollback, queued sysfs change, or queued ECC backoff), so callers only pause
+    /// engine scheduling on ticks that actually need to program the PLL.
+    pub const fn has_pending_hw_step(&self, session: &HbmSession) -> bool {
+        self.pending_rollback.is_some()
+            || (!session.write_inhibited()
+                && (self.pending_user_ndiv.is_some()
+                    || (self.pending_backoff
+                        && required_backoff_target(session, self.dbe_urgent).is_some())))
+    }
+
+    /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
+    ///
+    /// Returns `true` when the write schedules an actual clock change, and `false` for a
+    /// same-target no-op or write-inhibited session so same-tick ECC instability is not dropped.
+    /// When an ECC safety backoff is already pending and the written target already reaches or
+    /// beats the required safety rung (e.g. a watchdog writing `0` after an SBE at `82`),
+    /// `pending_backoff`, `pending_backoff_ticks`, `pending_backoff_reasons`, and `dbe_urgent`
+    /// are preserved so the active-quiesce deadline is not lost (#2062), matching the reverse
+    /// ordering in [`Self::record_instability`]. Any other explicit write supersedes the backoff.
+    pub fn record_user_write(&mut self, requested_ndiv: u8, session: &mut HbmSession) -> bool {
+        self.suppressed_effective_ndiv = None;
+        if session.write_inhibited() {
+            // If an earlier unverified PLL step exhausted its bounded automatic deferred
+            // rollback budget and left the session in `ClockUnknown` (holding PFIFO paused),
+            // allow an explicit operator baseline request (`0` or `baseline.ndiv()`) to
+            // rearm a fresh bounded rollback recovery pass so the held scheduler can be
+            // recovered once the transient fault clears.
+            if session.state == HbmSessionState::ClockUnknown
+                && let Some(base) = session.baseline
+            {
+                let effective = effective_user_target_ndiv(requested_ndiv, session);
+                if requested_ndiv == 0 || effective == base.ndiv() {
+                    self.pending_rollback = Some(base);
+                    self.pending_rollback_retries = 0;
+                    self.pending_user_ndiv = None;
+                    self.pending_user_explicit = false;
+                    return false;
+                }
+            }
+            self.pending_user_ndiv = Some(requested_ndiv);
+            self.pending_user_explicit = true;
+            return false;
+        }
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
+        if effective == session.backoff.active_ndiv {
+            // Same-target rewrite is a no-op: record the accepted user target so a future
+            // ECC backoff is preserved, clear any obsolete queued override, and preserve
+            // any pending/same-tick instability backoff.
+            session.backoff.user_ndiv = requested_ndiv;
+            session.backoff.ceiling_ndiv = effective;
+            self.pending_user_ndiv = None;
+            self.pending_user_explicit = false;
+            return false;
+        }
+        let preserve_backoff =
+            self.pending_backoff && satisfies_pending_backoff(session, self.dbe_urgent, effective);
+        self.pending_user_ndiv = Some(requested_ndiv);
+        self.pending_user_explicit = true;
+        if !preserve_backoff {
+            self.pending_backoff = false;
+            self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
+        }
+        true
+    }
+
+    /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
+    /// map additions or removals) with any queued or instability-suppressed target.
+    pub fn record_user_request(&mut self, requested_ndiv: u8, session: &mut HbmSession) {
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
+        if self
+            .suppressed_effective_ndiv
+            .is_some_and(|sup| sup != effective)
+        {
+            self.suppressed_effective_ndiv = None;
+        }
+        if self.suppressed_effective_ndiv == Some(effective) {
+            return;
+        }
+        let unchanged_request = session.backoff.user_request_unchanged(requested_ndiv);
+        let satisfies_safety = satisfies_pending_backoff(session, self.dbe_urgent, effective);
+        if let Some(pending) = self.pending_user_ndiv {
+            if requested_ndiv == pending {
+                return;
+            }
+            if unchanged_request || effective == session.backoff.active_ndiv {
+                if effective == session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                    session.backoff.ceiling_ndiv = effective;
+                }
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
+            } else if !self.pending_backoff || satisfies_safety {
+                self.pending_user_ndiv = Some(requested_ndiv);
+                self.pending_user_explicit = false;
+                if !self.pending_backoff {
+                    self.pending_backoff_reasons = 0;
+                }
+            } else {
+                // Pending ECC safety backoff is active and the passive replacement does
+                // not reach the required safety rung: withdraw any stale user request
+                // without dropping the backoff, and prevent passive polling from undoing it.
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
+                if effective < session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                } else {
+                    self.suppressed_effective_ndiv = Some(effective);
+                }
+            }
+            return;
+        }
+        if !unchanged_request {
+            if effective == session.backoff.active_ndiv {
+                session.backoff.user_ndiv = requested_ndiv;
+                session.backoff.ceiling_ndiv = effective;
+            } else if self.pending_backoff && !satisfies_safety {
+                // Passive settings change (e.g. removing a per-BDF override) must not
+                // erase an already queued ECC backoff unless it reaches the safety rung.
+                if effective < session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                } else {
+                    self.suppressed_effective_ndiv = Some(effective);
+                }
+            } else {
+                self.pending_user_ndiv = Some(requested_ndiv);
+                self.pending_user_explicit = false;
+                if !self.pending_backoff {
+                    self.pending_backoff_reasons = 0;
+                }
+            }
+        }
+    }
+
+    /// Records a memory-subsystem instability event while busy or idle.
+    ///
+    /// Multiple events arriving before the GPU becomes quiescent coalesce into a single
+    /// one-rung step-down so a burst under load does not collapse every rung at once.
+    /// - Queued upward raises are cancelled and suppressed by normalized effective NDIV.
+    /// - Queued decreases weaker than the required safety rung (e.g. `82 -> 80` when the
+    ///   next safety rung is `78`) are superseded by the safety backoff (while recording
+    ///   `user_ndiv` so passive polling cannot later undo the backoff).
+    /// - Queued decreases that already reach or beat the required safety rung (e.g. `0 -> 65`)
+    ///   stay queued while ALSO retaining `pending_backoff` in case the decrease is withdrawn
+    ///   before quiescence; once applied cleanly to `<= required_rung`, `pending_backoff` clears.
+    pub fn record_instability(&mut self, session: &mut HbmSession, reason_mask: u32) {
+        let is_dbe = (reason_mask
+            & (HbmBackoffReason::EccDbe.bit() | HbmBackoffReason::EccPoisonXid.bit()))
+            != 0;
+        let next_dbe_urgent = self.dbe_urgent || is_dbe;
+        if let Some(pending) = self.pending_user_ndiv {
+            let eff = effective_user_target_ndiv(pending, session);
+            if !satisfies_pending_backoff(session, next_dbe_urgent, eff) {
+                if eff < session.backoff.active_ndiv {
+                    // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
+                    // user's choice so passive polling won't re-raise after the 82 -> 78 step.
+                    session.backoff.user_ndiv = pending;
+                } else {
+                    self.suppressed_effective_ndiv = Some(eff);
+                }
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
+            }
+        }
+        if self.refused_backoff_ndiv == Some(session.backoff.active_ndiv) {
+            return;
+        }
+        if !self.pending_backoff {
+            self.pending_backoff_ticks = 0;
+        }
+        self.pending_backoff = true;
+        self.pending_backoff_reasons |= reason_mask;
+        if is_dbe {
+            self.dbe_urgent = true;
+        }
+    }
+
+    /// Records one busy 1 Hz tick where organic GPU idle was not observed while a safety
+    /// backoff was pending (#1538).
+    pub fn observe_busy_tick(&mut self) {
+        if self.pending_backoff {
+            self.pending_backoff_ticks = self.pending_backoff_ticks.saturating_add(1);
+        }
+    }
+
+    /// Returns `true` when a pending safety backoff must actively quiesce the GPU
+    /// (pause `NV_PFIFO_SCHED_DISABLE` and drain `NV_PGRAPH_STATUS`) instead of waiting
+    /// indefinitely for organic idle (#1538):
+    /// - Immediately on any uncorrectable DBE / ECC poison Xid at an unlocked clock.
+    /// - After [`MAX_SBE_DEFER_TICKS`] consecutive busy 1 Hz ticks for SBE / scrub backoffs.
+    pub fn needs_active_quiesce(&self, session: &HbmSession) -> bool {
+        if session.write_inhibited() || !self.pending_backoff {
+            return false;
+        }
+        session.backoff.active_ndiv > backoff_floor_ndiv(session.backoff_baseline_ndiv())
+            && (self.dbe_urgent || self.pending_backoff_ticks >= MAX_SBE_DEFER_TICKS)
+    }
+
+    /// Applies at most one queued HBM2 PLL step once `engines_idle` is true and
+    /// `pre_write_ok` still confirms quiescence right before `HBMPLL_COEFF_MC` (`0x98BC98`).
+    ///
+    /// If `pre_write_ok` returns `false` right before the register write (e.g. a userspace
+    /// channel doorbell arrived during the 16-FBPA survey), aborts before writing any PLL
+    /// register, leaves `session` untouched, and retains the queued step for the next idle tick.
+    /// When `session.write_inhibited()` is true, clears queued work immediately without
+    /// waiting for quiescence and reports an explicit user write so the caller can log
+    /// [`HbmOutcome::WriteInhibited`].
+    #[inline(never)]
+    pub fn poll_and_apply_quiesced<R: RegisterIo>(
+        &mut self,
+        session: &mut HbmSession,
+        io: &mut R,
+        engines_idle: bool,
+        mut pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmDeferredOutcome> {
+        // Priority 1: complete a deferred rollback from an earlier lock/readback failure
+        // whose immediate rollback was blocked by live traffic, even though the session is
+        // write-inhibited (`ClockUnknown`). Verified rollback transitions to `RolledBack`
+        // (keeping writes inhibited) and restores known `current_khz`.
+        if let Some(rollback_coeff) = self.pending_rollback {
+            if engines_idle {
+                if let Some(status) = session.retry_quiesced_rollback(
+                    io,
+                    rollback_coeff,
+                    |io| pre_write_ok(io, HbmWritePhase::Rollback),
+                    delay_us,
+                ) {
+                    if session.state == HbmSessionState::RolledBack {
+                        self.pending_rollback = None;
+                        self.pending_rollback_retries = 0;
+                    } else {
+                        self.pending_rollback_retries =
+                            self.pending_rollback_retries.saturating_add(1);
+                        if self.pending_rollback_retries >= MAX_DEFERRED_ROLLBACK_RETRIES {
+                            self.pending_rollback = None;
+                        }
+                    }
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: 0,
+                        requested_ndiv: rollback_coeff.ndiv(),
+                        write_inhibited_user_write: false,
+                    });
+                }
+                return None;
+            }
+        }
+        if session.write_inhibited() {
+            let pending_user = self.pending_user_ndiv.take();
+            let explicit = self.pending_user_explicit;
+            self.pending_user_explicit = false;
+            self.pending_backoff = false;
+            self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
+            if let Some(ndiv) = pending_user {
+                if explicit {
+                    return Some(HbmDeferredOutcome {
+                        status: HbmUnlockStatus::Skipped,
+                        backoff_reason_mask: 0,
+                        requested_ndiv: ndiv,
+                        write_inhibited_user_write: true,
+                    });
+                }
+            }
+            return None;
+        }
+        if self.pending_backoff
+            && self.pending_user_ndiv.is_none()
+            && required_backoff_target(session, self.dbe_urgent).is_none()
+        {
+            self.pending_backoff = false;
+            self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
+        }
+        if !engines_idle {
+            return None;
+        }
+        if let Some(ndiv) = self.pending_user_ndiv.take() {
+            let explicit = self.pending_user_explicit;
+            self.pending_user_explicit = false;
+            if !explicit && session.backoff.user_request_unchanged(ndiv) {
+                return None;
+            }
+            let target = effective_user_target_ndiv(ndiv, session);
+            if target == session.backoff.active_ndiv {
+                session.backoff.user_ndiv = ndiv;
+                session.backoff.ceiling_ndiv = target;
+                return None;
+            }
+            let saved_backoff = session.backoff;
+            let required_rung = required_backoff_target(session, self.dbe_urgent);
+            session.backoff.user_ndiv = ndiv;
+            session.backoff.ceiling_ndiv = target;
+            session.backoff.active_ndiv = target;
+            match session.step_to_guarded(io, target, saved_backoff, pre_write_ok, delay_us) {
+                Some((status, deferred_rollback)) => {
+                    if status != HbmUnlockStatus::Skipped {
+                        self.refused_backoff_ndiv = None;
+                    }
+                    if let Some(rb) = deferred_rollback {
+                        self.pending_rollback = Some(rb);
+                        self.pending_rollback_retries = 0;
+                    }
+                    // If a pending ECC backoff was retained alongside a downward user
+                    // decrease that satisfies it (either landing at/below the next safety
+                    // rung, or lowering further when already on the bottom rung), clear it.
+                    if self.pending_backoff
+                        && matches!(
+                            status,
+                            HbmUnlockStatus::Unlocked { to, .. }
+                                if to.ndiv() < saved_backoff.active_ndiv
+                                    && required_rung.is_none_or(|r| to.ndiv() <= r)
+                        )
+                    {
+                        self.pending_backoff = false;
+                        self.pending_backoff_reasons = 0;
+                        self.pending_backoff_ticks = 0;
+                        self.dbe_urgent = false;
+                    }
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: 0,
+                        requested_ndiv: ndiv,
+                        write_inhibited_user_write: false,
+                    });
+                }
+                None => {
+                    session.backoff = saved_backoff;
+                    self.pending_user_ndiv = Some(ndiv);
+                    self.pending_user_explicit = explicit;
+                    return None;
+                }
+            }
+        }
+        if self.pending_backoff {
+            let saved_backoff = session.backoff;
+            let baseline_ndiv = session.backoff_baseline_ndiv();
+            let next_opt = if self.dbe_urgent {
+                session.backoff.on_dbe_disqualify(baseline_ndiv)
+            } else {
+                session.backoff.on_instability(baseline_ndiv)
+            };
+            let Some(next) = next_opt else {
+                self.pending_backoff = false;
+                self.pending_backoff_reasons = 0;
+                self.pending_backoff_ticks = 0;
+                self.dbe_urgent = false;
+                return None;
+            };
+            match session.step_to_guarded(io, next, saved_backoff, pre_write_ok, delay_us) {
+                Some((status, deferred_rollback)) => {
+                    self.refused_backoff_ndiv =
+                        (status == HbmUnlockStatus::Skipped).then_some(saved_backoff.active_ndiv);
+                    if let Some(rb) = deferred_rollback {
+                        self.pending_rollback = Some(rb);
+                        self.pending_rollback_retries = 0;
+                    }
+                    self.pending_backoff = false;
+                    let reasons = self.pending_backoff_reasons;
+                    self.pending_backoff_reasons = 0;
+                    self.pending_backoff_ticks = 0;
+                    self.dbe_urgent = false;
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: reasons,
+                        requested_ndiv: session.target_ndiv,
+                        write_inhibited_user_write: false,
+                    });
+                }
+                None => {
+                    session.backoff = saved_backoff;
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Convenience wrapper around [`Self::poll_and_apply_quiesced`] using
+    /// [`is_gv100_pre_write_quiescent`] as the pre-write gate.
+    #[inline]
+    pub fn poll_and_apply(
+        &mut self,
+        session: &mut HbmSession,
+        io: &mut impl RegisterIo,
+        engines_idle: bool,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmDeferredOutcome> {
+        self.poll_and_apply_quiesced(
+            session,
+            io,
+            engines_idle,
+            |io, _| is_gv100_pre_write_quiescent(io),
+            delay_us,
+        )
+    }
+}
+
+pub(super) fn parse_dec_u32(s: &[u8]) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
@@ -1197,7 +2225,7 @@ fn parse_hex_u16(s: &[u8]) -> Option<u16> {
     Some(acc)
 }
 
-fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+pub(super) fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0;
     while i < s.len() {
         if s[i] == needle {
@@ -1208,7 +2236,7 @@ fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+pub(super) fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
     let mut i = s.len();
     while i > 0 {
         i -= 1;
@@ -1219,14 +2247,35 @@ fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
+fn parse_dec_i32(s: &[u8]) -> Option<i32> {
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match s[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let mag = parse_dec_u32(digits)?;
+    if neg {
+        if mag == (i32::MAX as u32) + 1 {
+            Some(i32::MIN)
+        } else {
+            i32::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i32::try_from(mag).ok()
+    }
+}
+
+fn parse_bdf_prefix_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, &[u8])> {
     let entry = entry_raw.trim_ascii();
     if entry.is_empty() {
         return None;
     }
     let eq_pos = find_byte(entry, b'=')?;
     let bdf = entry[..eq_pos].trim_ascii();
-    let val = parse_dec_u32(entry[eq_pos + 1..].trim_ascii())?;
+    let val_bytes = entry[eq_pos + 1..].trim_ascii();
     let dot_pos = rfind_byte(bdf, b'.')?;
     let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
     let dev_part = &bdf[..dot_pos];
@@ -1245,7 +2294,42 @@ fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u
     };
     let bus = parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok())?;
     let dev = parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    Some((dom_opt, bus, dev, func, val_bytes))
+}
+
+fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
+    let (dom_opt, bus, dev, func, val_bytes) = parse_bdf_prefix_bytes(entry_raw)?;
+    let val = parse_dec_u32(val_bytes)?;
     Some((dom_opt, bus, dev, func, val))
+}
+
+fn parse_bdf_override_with<T>(
+    spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    mut parse_val: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let mut matched = None;
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let Some((dom_opt, b, d, f, val_bytes)) = parse_bdf_prefix_bytes(entry_raw) else {
+            continue;
+        };
+        let Some(val) = parse_val(val_bytes) else {
+            continue;
+        };
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
+            matched = Some(val);
+        }
+    }
+    matched
 }
 
 /// Pure byte-slice parser for comma-separated per-PCI-BDF clock overrides such as
@@ -1258,22 +2342,19 @@ pub fn parse_bdf_clock_override_bytes(
     dev: u8,
     func: u8,
 ) -> Option<u32> {
-    let mut matched = None;
-    let mut rest = spec;
-    while !rest.is_empty() {
-        let (entry_raw, next) = match find_byte(rest, b',') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, &[][..]),
-        };
-        rest = next;
-        let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry_raw) else {
-            continue;
-        };
-        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
-            matched = Some(val);
-        }
-    }
-    matched
+    parse_bdf_override_with(spec, domain, bus, dev, func, parse_dec_u32)
+}
+
+/// Pure byte-slice parser for comma-separated signed per-PCI-BDF overrides such as
+/// `b"0000:01:00.0=+180,02:00.0=-100"`.
+pub fn parse_bdf_signed_override_bytes(
+    spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<i32> {
+    parse_bdf_override_with(spec, domain, bus, dev, func, parse_dec_i32)
 }
 
 /// Parses a comma-separated per-PCI-BDF clock override specification such as
@@ -1288,6 +2369,18 @@ pub fn parse_bdf_clock_override(
     func: u8,
 ) -> Option<u32> {
     parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
+}
+
+/// Parses a comma-separated signed per-PCI-BDF override specification such as
+/// `"0000:01:00.0=+180,02:00.0=-100"`.
+pub fn parse_bdf_signed_override(
+    spec: &str,
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<i32> {
+    parse_bdf_signed_override_bytes(spec.as_bytes(), domain, bus, dev, func)
 }
 
 // ============================================================================
@@ -1532,6 +2625,17 @@ pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Classifies GP100 live readback: bus-error words are failed reads, while
+/// readable coefficients outside the supported decoder shape remain unread.
+pub const fn gp100_live_mclk_khz_status(
+    raw_coeff: u32,
+) -> Result<Option<u32>, super::telemetry_validity::ReadFailure> {
+    if raw_coeff == u32::MAX || (raw_coeff >> 20) == 0xbad {
+        return Err(super::telemetry_validity::ReadFailure::Unreadable);
+    }
+    Ok(gp100_live_mclk_khz(raw_coeff))
 }
 
 /// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
@@ -2053,7 +3157,7 @@ impl HbmWriteTracker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nv_rs_abi::NvStatus;
 
@@ -2122,6 +3226,168 @@ mod tests {
         }
     }
 
+    /// The device table of a Tesla V100 (`reports/hardware-inventory-original-b3.json`).
+    #[rustfmt::skip]
+    pub(crate) const PTOP_GV100: [u32; 54] = [
+        0x8006183e, 0x80000003, 0x00400205, 0xb4028c3e, 0x8000004f, 0x0010407d, 0xb8030e3e,
+        0x8000004f, 0x04104085, 0x98c3aa3e, 0x8000004f, 0x0810408d, 0x84289e3e, 0x80000043,
+        0x00084055, 0, 0, 0, 0x8c679c3e, 0x80000037, 0x00087075, 0x8848243e, 0x8000003b,
+        0x001c805d, 0x9080a63e, 0x8000003b, 0x041cc065, 0x9ce52c3e, 0x8000004f, 0x0c104095,
+        0xa105ae3e, 0x8000004f, 0x1010409d, 0xa521303e, 0x8000004f, 0x141040a5, 0x94a2083e,
+        0x8000003b, 0x081d006d, 0x800b320e, 0x8000004b, 0x00a00001, 0xa947123e, 0x8000004f,
+        0x181040ad, 0xad60143e, 0x8000004f, 0x1c1040b5, 0xb181963e, 0x8000004f, 0x201040bd,
+        0x800d800a, 0x80000053, 0x00110015,
+    ];
+
+    /// The device table of a Tesla V100 and its `SCHEDULING_DISABLE`.
+    #[derive(Default)]
+    struct Runlists {
+        disabled: u32,
+        writes: usize,
+        fail_write: bool,
+        fail_readback: bool,
+        ignored_bits: u32,
+    }
+
+    impl RegisterIo for Runlists {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == SCHEDULING_DISABLE {
+                if self.fail_readback && self.writes != 0 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                return Ok(self.disabled);
+            }
+            let row = (offset - NV_PTOP_DEVICE_INFO_BASE) as usize / 4;
+            assert!(row < 64, "{offset:#x}");
+            Ok(PTOP_GV100.get(row).copied().unwrap_or(0))
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            assert_eq!(offset, SCHEDULING_DISABLE);
+            self.writes += 1;
+            if self.fail_write {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            // The register holds one bit for each of the 13 runlists and drops the rest.
+            self.disabled = value & 0x1fff & !self.ignored_bits;
+            Ok(())
+        }
+    }
+
+    /// The pause has to work on a register that holds only the runlists the card has: with a
+    /// 16-bit mask it never read back, and no live step or ECC backoff was ever applied.
+    #[test]
+    fn runlist_pause_uses_the_runlists_of_the_device_table() {
+        let mut gpu = Runlists {
+            disabled: 1 << 5, // held by another owner
+            ..Default::default()
+        };
+        let first = RunlistPause {
+            runlists: Some(0x1fff),
+            added: Some(0x1fdf),
+            readback: Some(0x1fff),
+            paused: true,
+        };
+        assert_eq!(pause_gv100_runlists(&mut gpu), first);
+        assert_eq!(gpu.writes, 1);
+        // Already paused: nothing to write and nothing new to own.
+        let again = RunlistPause {
+            added: Some(0),
+            ..first
+        };
+        assert_eq!(pause_gv100_runlists(&mut gpu), again);
+        assert_eq!(gpu.writes, 1);
+        assert_eq!(ptop_runlist_mask([0x8006183e, u32::MAX]), None);
+        assert_eq!(ptop_runlist_mask([0; 64]), None);
+    }
+
+    #[test]
+    fn runlist_pause_keeps_ownership_only_after_a_successful_write() {
+        let held = 1 << 5;
+        let added = 0x1fff & !held;
+        for (fail_write, fail_readback, ignored_bits, owned, readback) in [
+            (true, false, 0, None, Some(held)),
+            (false, true, 0, Some(added), None),
+            (false, false, 1, Some(added), Some(0x1ffe)),
+        ] {
+            let mut gpu = Runlists {
+                disabled: held,
+                writes: 0,
+                fail_write,
+                fail_readback,
+                ignored_bits,
+            };
+            let pause = pause_gv100_runlists(&mut gpu);
+            assert_eq!(gpu.writes, 1);
+            assert!(!pause.paused);
+            assert_eq!(pause.added, owned);
+            assert_eq!(pause.readback, readback);
+        }
+    }
+
+    /// A card that does nothing but answer the driver's own register accesses. Each access is
+    /// PCIe traffic, which an idle counter with bit 29 in its mask counts as busy.
+    struct IdleCardWithPcieTraffic {
+        card: MockGv100,
+        fb_mask: u32,
+        fb_count: u32,
+    }
+
+    impl IdleCardWithPcieTraffic {
+        fn access(&mut self) {
+            if self.fb_mask & 1 << 29 != 0 {
+                self.fb_count += 1;
+            }
+        }
+    }
+
+    impl RegisterIo for IdleCardWithPcieTraffic {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            use crate::gpu::pmu_pmgr::{PMU_IDLE_COUNT_BASE, PMU_IDLE_STRIDE};
+            self.access();
+            if offset == PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE {
+                return Ok(self.fb_count);
+            }
+            self.card.read32(offset)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            use crate::gpu::pmu_pmgr::{PMU_IDLE_COUNT_BASE, PMU_IDLE_MASK_BASE, PMU_IDLE_STRIDE};
+            self.access();
+            if offset == PMU_IDLE_MASK_BASE + 2 * PMU_IDLE_STRIDE {
+                self.fb_mask = value;
+            } else if offset == PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE {
+                self.fb_count = 0;
+            }
+            self.card.write32(offset, value)
+        }
+    }
+
+    /// The driver's own register reads must not count as memory traffic: they come between the
+    /// counter reset and the check before the PLL write, so the step would never be applied.
+    #[test]
+    fn dbe_backoff_is_applied_although_the_driver_reads_registers() {
+        let mut io = IdleCardWithPcieTraffic {
+            card: MockGv100::new(65),
+            fb_mask: 0,
+            fb_count: 0,
+        };
+        crate::gpu::pmu_pmgr::init_hw_idle_counters(&mut io);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        let mut def = HbmDeferredStep::new();
+        def.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        crate::gpu::pmu_pmgr::reset_hw_idle_counters(&mut io);
+        def.poll_and_apply_quiesced(
+            &mut sess,
+            &mut io,
+            true,
+            |io, _| is_gv100_pre_write_quiescent(io),
+            |_| {},
+        )
+        .expect("the step down after a double-bit error must be applied on an idle card");
+        assert_eq!(HbmCoeff(io.card.coeff[0]).ndiv(), STOCK_V100_NDIV);
+    }
+
     #[test]
     fn gv100_hbm_unlock_877_to_1053_and_restore() {
         let mut gpu = MockGv100::new(65);
@@ -2164,13 +3430,22 @@ mod tests {
     #[test]
     fn adaptive_hbm_backoff_ladder_and_bidirectional_step_down() {
         let mut backoff = HbmAutoBackoff::new(82);
-        assert_eq!(backoff.on_instability(), Some(78));
-        assert_eq!(backoff.on_instability(), Some(74));
-        assert_eq!(backoff.on_instability(), Some(70));
-        assert_eq!(backoff.on_instability(), Some(67));
-        assert_eq!(backoff.on_instability(), Some(65));
-        assert_eq!(backoff.on_instability(), None);
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(78));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(74));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(70));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(67));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(65));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), None);
         assert_eq!(backoff.backoff_count, 5);
+
+        let mut stepped = HbmAutoBackoff::new(82);
+        let mut urgent = stepped;
+        assert_eq!(stepped.on_instability(80), Some(80));
+        assert_eq!(stepped.on_instability(80), None);
+        assert_eq!(stepped.on_dbe_disqualify(80), None);
+        assert_eq!(urgent.on_dbe_disqualify(80), Some(80));
+        assert_eq!((stepped.active_ndiv, stepped.ceiling_ndiv), (80, 80));
+        assert_eq!(urgent, stepped);
 
         // User can explicitly override via sysfs (both up and down to stock 0 -> 65).
         assert_eq!(backoff.on_user_request(78), Some(78));
@@ -2179,7 +3454,7 @@ mod tests {
         // Issue #260: after backing off from 81 -> 78, polling 81 must preserve backoff,
         // while an explicit sysfs re-write of the *same* 81 must climb back to 81.
         let mut b2 = HbmAutoBackoff::new(81);
-        assert_eq!(b2.on_instability(), Some(78));
+        assert_eq!(b2.on_instability(STOCK_V100_NDIV), Some(78));
         assert_eq!(b2.on_user_request(81), None);
         assert_eq!(b2.active_ndiv, 78);
         assert_eq!(b2.on_user_write(81), Some(81));
@@ -2569,6 +3844,51 @@ mod tests {
         }
     }
 
+    /// SD-193: with an unconfirmed precharge nothing writes the PLL: not the start, a later
+    /// parameter write, an ECC error or the teardown. A failed survey does not change that.
+    #[test]
+    fn unconfirmed_precharge_keeps_every_clock_write_away() {
+        let mut gpu = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(false));
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert_eq!(gpu.writes, 0);
+    }
+
+    /// The clock is unknown from the session before, the first survey fails and the precharge is not
+    /// confirmed: a later survey may still find the clock, but it must not bring the writes back.
+    #[test]
+    fn unconfirmed_precharge_leaves_the_read_only_recovery() {
+        let mut gpu = cmp_100_210_three_stack();
+        gpu.fbio_fuse = 0;
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.survey_fault.is_some());
+        assert!(!sess.is_clock_verified(true));
+
+        gpu.fbio_fuse = 0xf;
+        assert!(sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!((sess.current_khz, sess.survey_fault), (877_500, None));
+        assert_eq!(sess.state, HbmSessionState::PrechargeUnconfirmed);
+        assert_eq!(sess.baseline, None);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!(gpu.writes, 0);
+    }
+
     #[test]
     fn hbm_session_outcome_names_every_start_and_step_result() {
         // Values are shared with nv_rs_hbm_clock_outcome_log in kernel-open/nvidia/gpu_owner.c.
@@ -2580,6 +3900,7 @@ mod tests {
         assert_eq!(HbmOutcome::RolledBack as u32, 5);
         assert_eq!(HbmOutcome::ClockUnknown as u32, 6);
         assert_eq!(HbmOutcome::WriteInhibited as u32, 7);
+        assert_eq!(HbmOutcome::PrechargeUnconfirmed as u32, 10);
         assert_eq!(HbmSurveyFaultKind::CanaryMismatch as u32, 1);
         assert_eq!(HbmSurveyFaultKind::CfgUnreadable as u32, 2);
         assert_eq!(HbmSurveyFaultKind::CoeffUnreadable as u32, 3);
@@ -2681,6 +4002,8 @@ mod tests {
         bad_from: usize,
         bad_until: usize,
         bad_value: u32,
+        /// The coefficient that every partition has from the first bad read on.
+        coeff_after: Option<u32>,
     }
 
     impl MockGlitchGv100 {
@@ -2692,6 +4015,7 @@ mod tests {
                 bad_from,
                 bad_until,
                 bad_value,
+                coeff_after: None,
             }
         }
     }
@@ -2701,6 +4025,9 @@ mod tests {
             if offset == self.watch {
                 self.watch_reads += 1;
                 if (self.bad_from..self.bad_until).contains(&self.watch_reads) {
+                    if let Some(coeff) = self.coeff_after {
+                        self.gpu.gpu.coeff = [coeff; FBPA_COUNT];
+                    }
                     return Ok(self.bad_value);
                 }
             }
@@ -2741,6 +4068,32 @@ mod tests {
             (sess.state, sess.current_khz),
             (HbmSessionState::ClockUnknown, 0)
         );
+
+        // The start waits once and looks again. It goes on if the clock is the one from before
+        // (read 7 alone was bad, or the fuses stay unreadable from the first look on), and not
+        // if the partitions have relocked at another one.
+        const MOVED: Option<u32> = Some(0x0001_5202);
+        for (watch, bad_from, bad_until, bad_value, coeff_after) in [
+            (fbpa_cfg(5), 7, 8, 0x0000_0009, None),
+            (FUSE_OPT_FBIO, 5, usize::MAX, 0xbadf_1100, None),
+            (fbpa_cfg(5), 7, 8, 0x0000_0009, MOVED),
+        ] {
+            let mut gpu = MockGlitchGv100::new(watch, bad_from, bad_until, bad_value);
+            (gpu.gpu.refuse_ndiv, gpu.coeff_after) = (Some(82), coeff_after);
+            let mut waited = 0;
+            let (sess, st) = HbmSession::begin(&mut gpu, 82, |us| waited += us);
+            assert_eq!((gpu.gpu.gpu.writes, waited), (2, LOCK_POLL_US));
+            let (outcome, state, khz) = if coeff_after == MOVED {
+                (HbmOutcome::ClockUnknown, HbmSessionState::ClockUnknown, 0)
+            } else {
+                (HbmOutcome::RolledBack, HbmSessionState::RolledBack, 877_500)
+            };
+            assert_eq!(sess.outcome(st), outcome);
+            assert_eq!((sess.state, sess.current_khz), (state, khz));
+            assert_eq!(sess.baseline, Some(HbmCoeff(0x0001_4102)));
+            assert_eq!(sess.survey_fault, None);
+            assert_eq!(sess.is_clock_verified(false), khz != 0);
+        }
 
         // A live step whose rollback is verified but whose survey after it fails.
         // FBPA 5 cfg reads: 1 start, 2 step survey, 3-4 NDIV 80 refused, 5-6 rollback, 7 after.
@@ -2829,14 +4182,16 @@ mod tests {
         );
 
         // Same for a live step: reads 1-2 start survey, 3-4 step survey, 5 the canary just
-        // before the NDIV 80 write (fails once), then a verified rollback and a good survey.
+        // before the NDIV 80 write (fails once). Live steps skip the unnecessary rollback
+        // on a pre-write canary refusal, leaving the PLL untouched (0 writes) and the
+        // follow-up survey confirming the unchanged baseline clock.
         let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 5, 6, u32::MAX);
         let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
         let st = sess
             .on_user_write(&mut gpu, 80, |_| {})
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
-        assert_eq!(gpu.gpu.gpu.writes, 1);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
         assert_ne!(sess.outcome(st), HbmOutcome::RolledBack);
         assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, canary);
@@ -2881,9 +4236,7 @@ mod tests {
         assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
         assert_eq!(sess.survey_fault, None);
 
-        // A refused baseline restoration (`v100_hbm_ndiv = 0` after a rejected request) is
-        // reported as the refusal, not as Disabled: start at MDIV 3 / NDIV 65, request 80
-        // (rejected, but it moves the active NDIV), then 0 (restore to 65, also rejected).
+        // A refused raise leaves the active divider at baseline, so a zero request is a no-op.
         let mut gpu = MockGv100::new(65);
         gpu.coeff = [0x0001_4103; FBPA_COUNT];
         let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
@@ -2893,12 +4246,18 @@ mod tests {
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::Skipped);
         assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
-        let st = sess
-            .on_user_write(&mut gpu, 0, |_| {})
-            .expect("baseline restoration attempted");
-        assert_eq!(st, HbmUnlockStatus::Skipped);
-        assert_eq!(sess.target_ndiv, 65);
-        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
+        assert_eq!(sess.on_user_write(&mut gpu, 0, |_| {}), None);
+        let mut def = HbmDeferredStep::new();
+        for _ in 0..2 {
+            assert!(def.record_user_write(80, &mut sess));
+            let out = def
+                .poll_and_apply(&mut sess, &mut gpu, true, |_| {})
+                .unwrap();
+            assert_eq!(sess.outcome(out.status), HbmOutcome::NonStockPll);
+            def.record_user_request(80, &mut sess);
+            assert_eq!(sess.backoff.user_ndiv, 80);
+            assert!(!def.has_pending_hw_step(&sess));
+        }
         assert_eq!(gpu.writes, 0);
     }
 
@@ -2957,6 +4316,7 @@ mod tests {
         struct MockEcc {
             sbe: [[u32; 2]; FBPA_COUNT],
             dbe: [[u32; 2]; FBPA_COUNT],
+            status: [[u32; 2]; FBPA_COUNT],
             floorswept_mask: u16,
         }
         impl RegisterIo for MockEcc {
@@ -2969,7 +4329,7 @@ mod tests {
                             return Ok(0xbadf_5040);
                         }
                         return Ok(match reg {
-                            0x0478 | 0x047c => 0x0000_0002,
+                            0x0478 | 0x047c => self.status[idx][usize::from(reg == 0x047c)],
                             0x0480 => self.sbe[idx][0],
                             0x0484 => self.sbe[idx][1],
                             0x0488 => self.dbe[idx][0],
@@ -2987,6 +4347,7 @@ mod tests {
         let mut mock_ecc = MockEcc {
             sbe: [[0; 2]; FBPA_COUNT],
             dbe: [[0; 2]; FBPA_COUNT],
+            status: [[2; 2]; FBPA_COUNT],
             floorswept_mask: 1u16 << 15,
         };
         mock_ecc.sbe[0][0] = 3;
@@ -2997,6 +4358,7 @@ mod tests {
         mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
+        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
         assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
         assert_eq!(snap.per_fbpa_sbe[0], 3);
@@ -3004,6 +4366,104 @@ mod tests {
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
+        assert_eq!(snap.per_subp_sbe[6], [137, 2]);
+        assert_eq!(snap.per_subp_dbe[7], [0, 1]);
+
+        let mut known = SubpDbe::default();
+        let mut risen = |ecc: &mut MockEcc| poll_gv100_fbpa_ecc(ecc).take_risen_dbe(&mut known);
+        mock_ecc.floorswept_mask = 1 << 5;
+        // The first poll finds counts above zero and stores them. Unchanged, they name nothing.
+        mock_ecc.dbe = [[4, 9]; FBPA_COUNT];
+        assert_eq!(risen(&mut mock_ecc), !(0b11 << 10));
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // Several at once. Partition 5 is not named while it cannot be read, and once when it can.
+        mock_ecc.dbe[0][1] = 10;
+        mock_ecc.dbe[15] = [5, 10];
+        assert_eq!(risen(&mut mock_ecc), 0b10 | 0b11 << 30);
+        mock_ecc.floorswept_mask = 0;
+        assert_eq!(risen(&mut mock_ecc), 0b11 << 10);
+        mock_ecc.floorswept_mask = 1 << 5;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        mock_ecc.floorswept_mask = 0;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // 5/1 alone cannot be read while 5/0 rises. It keeps its count, so it is not named when it can be read again.
+        mock_ecc.dbe[5] = [5, 0xbadf_5040];
+        assert_eq!(risen(&mut mock_ecc), 0b01 << 10);
+        mock_ecc.dbe[5][1] = 9;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // Each position alone. The other counts fall to 0, which names nothing and is the new base.
+        for subp in 0..32 {
+            mock_ecc.dbe = [[0; 2]; FBPA_COUNT];
+            assert_eq!(risen(&mut mock_ecc), 0);
+            mock_ecc.dbe[subp / 2][subp % 2] = 1;
+            assert_eq!(risen(&mut mock_ecc), 1 << subp);
+        }
+
+        // Nothing wraps or stops at 0xffff.
+        (mock_ecc.sbe, mock_ecc.dbe) = ([[0; 2]; FBPA_COUNT], [[0; 2]; FBPA_COUNT]);
+        (mock_ecc.sbe[3], mock_ecc.dbe[3]) = ([0x0001_0005, 0xffff], [0xffff, 1]);
+        let part3 = |ecc: &mut MockEcc| {
+            let snap = poll_gv100_fbpa_ecc(ecc);
+            let sums = (snap.per_fbpa_sbe[3], snap.per_fbpa_dbe[3]);
+            assert_eq!((snap.total_sbe, snap.total_dbe), sums);
+            assert_eq!(snap.per_subp_dbe[3][0] + snap.per_subp_dbe[3][1], sums.1);
+            sums
+        };
+        assert_eq!(part3(&mut mock_ecc), (0x0002_0004, 0x0001_0000));
+        risen(&mut mock_ecc);
+        mock_ecc.dbe[3][0] = 0x0001_0000;
+        assert_eq!(risen(&mut mock_ecc), 1 << 6);
+        // Overflow bit 17 is for the single-bit count and 18 for the double-bit count of the same subpartition.
+        const WRAP: u64 = 1 << 32;
+        for (status, sbe, dbe) in [(1 << 17, WRAP, 0), (1 << 18, 0, WRAP), (0xfff9_fff0, 0, 0)] {
+            for subp in 0..2 {
+                mock_ecc.status[3] = if subp == 0 { [status, 2] } else { [2, status] };
+                assert_eq!(part3(&mut mock_ecc), (sbe + 0x2_0004, dbe + 0x1_0001));
+                let count = poll_gv100_fbpa_ecc(&mut mock_ecc).per_subp_dbe[3][subp];
+                assert_eq!(count >= WRAP, dbe == WRAP, "{status:#x} {subp}");
+            }
+        }
+        // First overflow of 3/0: the word starts again at 0 and the count goes on, also while the bit stays set.
+        mock_ecc.status[3] = [1 << 18, 2];
+        for word in [0, 1, u32::MAX - 1] {
+            // With the bit already set at the first poll, the next error is named too (the step to 0 is a fall there).
+            let previous = mock_ecc.dbe[3][0];
+            let mut fresh = [[u64::MAX; 2]; FBPA_COUNT];
+            assert_eq!(
+                poll_gv100_fbpa_ecc(&mut mock_ecc).take_dbe_increases(&mut fresh),
+                (0, 0)
+            );
+            mock_ecc.dbe[3][0] = word;
+            assert_eq!(part3(&mut mock_ecc).1, WRAP + u64::from(word) + 1);
+            assert_eq!(risen(&mut mock_ecc), 1 << 6);
+            let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
+            let delta = u64::from(word.saturating_sub(previous));
+            assert_eq!(
+                snap.take_dbe_increases(&mut fresh),
+                (u32::from(delta != 0) << 6, delta)
+            );
+        }
+        // The second overflow cannot be told. The count falls, names nothing, and is the new base.
+        mock_ecc.dbe[3][0] = 0;
+        assert_eq!(part3(&mut mock_ecc).1, WRAP + 1);
+        assert_eq!(risen(&mut mock_ecc), 0);
+        mock_ecc.dbe[3][0] = 1;
+        assert_eq!(risen(&mut mock_ecc), 1 << 6);
+
+        // Two subpartitions holding 40,000+ errors each sum cleanly in u64 via partition-masked poll.
+        let mut wide_ecc = MockEcc {
+            sbe: [[0; 2]; FBPA_COUNT],
+            dbe: [[0; 2]; FBPA_COUNT],
+            status: [[2; 2]; FBPA_COUNT],
+            floorswept_mask: 0xfffe,
+        };
+        wide_ecc.sbe[0] = [40_000, 40_000];
+        wide_ecc.dbe[0] = [40_001, 40_002];
+        let wide_snap = poll_fbpa_ecc_partitions(&mut wide_ecc, 1);
+        assert_eq!(wide_snap.per_fbpa_sbe[0], 80_000);
+        assert_eq!(wide_snap.per_fbpa_dbe[0], 80_003);
+        assert_eq!(wide_snap.total_sbe, 80_000);
+        assert_eq!(wide_snap.total_dbe, 80_003);
     }
 
     #[test]
@@ -3016,6 +4476,21 @@ mod tests {
         assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
         assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
         assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
+    }
+
+    #[test]
+    fn per_bdf_signed_override_parses_signed_values_and_rejects_overflow() {
+        let spec = "0000:01:00.0=+180, 02:00.0=-250, 0001:b3:00.0=0, 01:00.0=210, 03:00.0=9999999999, 04:00.0=-, 05:00.0=-2147483648";
+        assert_eq!(parse_bdf_signed_override(spec, 0, 0x01, 0, 0), Some(210));
+        assert_eq!(parse_bdf_signed_override(spec, 0, 0x02, 0, 0), Some(-250));
+        assert_eq!(parse_bdf_signed_override(spec, 1, 0xb3, 0, 0), Some(0));
+        assert_eq!(parse_bdf_signed_override(spec, 0, 0xb3, 0, 0), None);
+        assert_eq!(parse_bdf_signed_override(spec, 0, 0x03, 0, 0), None);
+        assert_eq!(parse_bdf_signed_override(spec, 0, 0x04, 0, 0), None);
+        assert_eq!(
+            parse_bdf_signed_override(spec, 0, 0x05, 0, 0),
+            Some(i32::MIN)
+        );
     }
 
     struct MockMultiGenHbm {
@@ -3400,6 +4875,11 @@ mod tests {
         assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
         assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
         assert_eq!(gp100_live_mclk_khz(0x0001_0a01), None);
+        assert_eq!(gp100_live_mclk_khz_status(0x0001_0a01), Ok(None));
+        assert_eq!(
+            gp100_live_mclk_khz_status(u32::MAX),
+            Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+        );
     }
 
     #[test]
@@ -3458,5 +4938,865 @@ mod tests {
         assert_eq!(sess2.baseline.map(|c| c.ndiv()), Some(66));
         assert!(sess2.restore(&mut mock2, |_| {}));
         assert_eq!(HbmCoeff(mock2.coeff[0]).ndiv(), 66);
+    }
+
+    #[test]
+    fn gv100_engines_idle_requires_zero_util_no_activity_and_zero_pgraph_status() {
+        use crate::gpu::pmu_pmgr::HwIdleSample;
+        let idle = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 0,
+            raw_fb_busy: 0,
+        };
+        let sub_1pct_fb = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 0,
+            raw_fb_busy: 50,
+        };
+        let sub_1pct_gr = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 12,
+            raw_fb_busy: 0,
+        };
+
+        let mut mock = MockGv100::new(65);
+        // MockGv100 returns 0 for NV_PGRAPH_STATUS (0x400700) and PMU idle counters by default.
+        assert!(is_gv100_engines_idle(&mut mock, Some(idle), false));
+        // Any RMAPI activity, sub-1% non-zero raw GR/FB count, or missing counters -> busy.
+        assert!(!is_gv100_engines_idle(&mut mock, Some(idle), true));
+        assert!(!is_gv100_engines_idle(&mut mock, Some(sub_1pct_fb), false));
+        assert!(!is_gv100_engines_idle(&mut mock, Some(sub_1pct_gr), false));
+        assert!(!is_gv100_engines_idle(&mut mock, None, false));
+
+        struct BusyPgraph {
+            base: MockGv100,
+            pgraph_status: u32,
+            fb_busy_cnt: u32,
+        }
+        impl RegisterIo for BusyPgraph {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS {
+                    return Ok(self.pgraph_status);
+                }
+                if offset
+                    == crate::gpu::pmu_pmgr::PMU_IDLE_COUNT_BASE
+                        + 2 * crate::gpu::pmu_pmgr::PMU_IDLE_STRIDE
+                {
+                    return Ok(self.fb_busy_cnt);
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.base.write32(offset, value)
+            }
+        }
+        let mut busy = BusyPgraph {
+            base: MockGv100::new(65),
+            pgraph_status: 1,
+            fb_busy_cnt: 0,
+        };
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
+        busy.pgraph_status = 0xbadf_0001;
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
+        busy.pgraph_status = 0;
+        busy.fb_busy_cnt = 5;
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
+        busy.fb_busy_cnt = 0;
+        assert!(is_gv100_engines_idle(&mut busy, Some(idle), false));
+    }
+
+    #[test]
+    fn hbm_deferred_step_defers_and_coalesces_busy_backoffs_until_idle() {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut mock, 82, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { .. }));
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        let writes_after_unlock = mock.writes;
+
+        let mut deferred = HbmDeferredStep::new();
+        // Multiple ECC SBE/DBE signals while the GPU is busy MUST NOT write HBMPLL_COEFF_MC.
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, false, |_| {})
+            .is_none());
+        deferred.record_instability(&mut sess, HbmBackoffReason::CeTimeout.bit());
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, false, |_| {})
+            .is_none());
+        assert_eq!(mock.writes, writes_after_unlock);
+        assert_eq!(sess.backoff.active_ndiv, 82);
+
+        // If work starts mid-survey right before HBMPLL_COEFF_MC is written, pre_write_ok
+        // aborts before any PLL write, keeps session Ready, and retains the queued backoff.
+        assert!(deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_, _| false, |_| {})
+            .is_none());
+        assert_eq!(mock.writes, writes_after_unlock);
+        assert_eq!(sess.state, HbmSessionState::Ready);
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        assert!(deferred.pending_backoff);
+
+        // On the next idle tick, coalesces into ONE rung step (82 -> 78) with combined reasons.
+        let out = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("queued backoff should apply when idle");
+        assert!(matches!(
+            out.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 82 && to.ndiv() == 78
+        ));
+        assert_eq!(
+            out.backoff_reason_mask,
+            HbmBackoffReason::EccSbe.bit() | HbmBackoffReason::CeTimeout.bit()
+        );
+        assert_eq!(sess.backoff.active_ndiv, 78);
+        assert_eq!(mock.writes, writes_after_unlock + 1);
+        // No second step on the next idle tick without a new instability signal.
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .is_none());
+    }
+
+    #[test]
+    fn hbm_deferred_step_handles_busy_sysfs_writes_and_instability_precedence() {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 82, |_| {});
+        let writes_after_unlock = mock.writes;
+
+        let mut deferred = HbmDeferredStep::new();
+        // Weak decrease (82 -> 80) queued while busy, then ECC arrives (safety rung = 78):
+        // safety backoff supersedes the weaker decrease and steps directly 82 -> 78 on idle.
+        assert!(deferred.record_user_write(80, &mut sess));
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        let out_78 = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("ECC backoff should supersede weaker 82 -> 80 decrease");
+        assert!(matches!(
+            out_78.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 82 && to.ndiv() == 78
+        ));
+        assert_eq!(out_78.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(sess.backoff.user_ndiv, 80);
+        assert_eq!(sess.backoff.active_ndiv, 78);
+
+        // Equal-active explicit write of 78 returns false (does not drop same-tick ECC),
+        // AND updates user_ndiv=78 so a later ECC backoff to 74 is NOT undone by passive polling.
+        assert!(!deferred.record_user_write(78, &mut sess));
+        assert_eq!(sess.backoff.user_ndiv, 78);
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        let out_74 = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("same-tick ECC backoff must still run after equal-active write");
+        assert!(matches!(
+            out_74.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 78 && to.ndiv() == 74
+        ));
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        // Unchanged passive poll of 78 must NOT undo the 78 -> 74 backoff.
+        deferred.record_user_request(78, &mut sess);
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .is_none());
+        assert_eq!(sess.backoff.active_ndiv, 74);
+
+        // User queues clamped upward raise (83 -> effective 82) while busy, then fresh SBE
+        // occurs before idle, then per-BDF override is removed leaving global 82 (same
+        // effective NDIV 82): normalized suppression MUST hold so 74 -> 70 backoff runs.
+        assert!(deferred.record_user_write(83, &mut sess));
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, false, |_| {})
+            .is_none());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        deferred.record_user_request(82, &mut sess);
+        assert!(deferred.pending_user_ndiv.is_none());
+        assert!(deferred.pending_backoff);
+        let out = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("backoff should survive normalized 83 -> 82 passive poll");
+        assert!(matches!(
+            out.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 74 && to.ndiv() == 70
+        ));
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(sess.backoff.active_ndiv, 70);
+
+        // Removing a queued per-BDF override (82 -> global 70) invalidates the pending target
+        // even when HbmWriteTracker reports no explicit global write.
+        assert!(deferred.record_user_write(82, &mut sess));
+        assert_eq!(deferred.pending_user_ndiv, Some(82));
+        deferred.record_user_request(70, &mut sess);
+        assert_eq!(deferred.pending_user_ndiv, None);
+        assert_eq!(sess.backoff.user_ndiv, 70);
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .is_none());
+
+        // User queues baseline restore (0 -> 65) while busy, then SBE occurs before idle:
+        // downward/baseline user request is preserved (and clears retained pending_backoff
+        // once hardware reaches 65 <= safety rung 67).
+        assert!(deferred.record_user_write(0, &mut sess));
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(deferred.pending_backoff);
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, false, |_| {})
+            .is_none());
+        let out2 = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("downward user write should apply on idle");
+        assert!(matches!(
+            out2.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 70 && to.ndiv() == 65
+        ));
+        assert_eq!(out2.backoff_reason_mask, 0);
+        assert!(!deferred.pending_backoff);
+        assert_eq!(sess.backoff.active_ndiv, 65);
+        assert_eq!(mock.writes, writes_after_unlock + 4);
+    }
+
+    #[test]
+    fn hbm_deferred_step_recovers_deferred_rollback_on_later_quiescent_tick() {
+        struct LockFailOnTargetWrite {
+            base: MockGv100,
+            fail_next_write: bool,
+        }
+        impl RegisterIo for LockFailOnTargetWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.base.cfg = if self.fail_next_write {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut mock = LockFailOnTargetWrite {
+            base: MockGv100::new(65),
+            fail_next_write: false,
+        };
+        let (mut sess, st) = HbmSession::begin(&mut mock, 74, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { .. }));
+        let from_coeff = HbmCoeff(mock.base.coeff[0]);
+        assert_eq!(from_coeff.ndiv(), 74);
+
+        let mut deferred = HbmDeferredStep::new();
+        // Queue a raise to 82, but simulate lock timeout on the target write AND live GPU
+        // traffic arriving during the lock poll so the immediate rollback is refused.
+        assert!(deferred.record_user_write(82, &mut sess));
+        mock.fail_next_write = true;
+        let out_unverified = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .expect("target lock failure with busy rollback reports FailedUnverified");
+        assert!(matches!(
+            out_unverified.status,
+            HbmUnlockStatus::FailedUnverified { from } if from == from_coeff
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(sess.current_khz, 0);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
+        // While GPU stays busy, an explicit sysfs write reports WriteInhibited WITHOUT
+        // discarding pending_rollback.
+        assert!(!deferred.record_user_write(70, &mut sess));
+        let out_inhibited = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, false, |_, _| false, |_| {})
+            .expect("explicit write while ClockUnknown reports WriteInhibited");
+        assert!(out_inhibited.write_inhibited_user_write);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
+        // If the first quiescent rollback retry also fails lock/readback, keep
+        // pending_rollback armed so a subsequent quiet tick can still restore `from`.
+        let out_retry_fail = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                |_| {},
+            )
+            .expect("failed rollback retry should report FailedUnverified");
+        assert!(matches!(
+            out_retry_fail.status,
+            HbmUnlockStatus::FailedUnverified { from } if from == from_coeff
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
+        // On a later quiescent tick once the PLL settles, pending_rollback restores `from`
+        // and transitions ClockUnknown -> RolledBack (staying write-inhibited with verified khz).
+        mock.fail_next_write = false;
+        let out_recovered = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                |_| {},
+            )
+            .expect("deferred rollback should restore and verify previous clock when idle");
+        assert_eq!(out_recovered.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
+        assert_eq!(sess.current_khz, from_coeff.khz());
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(deferred.pending_rollback, None);
+        assert_eq!(deferred.pending_rollback_retries, 0);
+        assert!(sess.write_inhibited());
+
+        // Sustained lock/readback failure on deferred rollback must stop retrying after
+        // MAX_DEFERRED_ROLLBACK_RETRIES instead of reprogramming forever.
+        let mut mock2 = LockFailOnTargetWrite {
+            base: MockGv100::new(65),
+            fail_next_write: false,
+        };
+        let (mut sess2, _) = HbmSession::begin(&mut mock2, 74, |_| {});
+        let mut deferred2 = HbmDeferredStep::new();
+        assert!(deferred2.record_user_write(82, &mut sess2));
+        mock2.fail_next_write = true;
+        assert!(deferred2
+            .poll_and_apply_quiesced(
+                &mut sess2,
+                &mut mock2,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .is_some());
+        assert!(deferred2.pending_rollback.is_some());
+        for attempt in 1..=MAX_DEFERRED_ROLLBACK_RETRIES {
+            let out = deferred2
+                .poll_and_apply_quiesced(
+                    &mut sess2,
+                    &mut mock2,
+                    true,
+                    |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                    |_| {},
+                )
+                .expect("retry attempt should run");
+            assert!(matches!(
+                out.status,
+                HbmUnlockStatus::FailedUnverified { .. }
+            ));
+            assert_eq!(deferred2.pending_rollback_retries, attempt);
+            if attempt < MAX_DEFERRED_ROLLBACK_RETRIES {
+                assert!(deferred2.pending_rollback.is_some());
+            } else {
+                assert_eq!(deferred2.pending_rollback, None);
+            }
+        }
+        assert!(!deferred2.has_pending_hw_step(&sess2));
+        assert!(deferred2
+            .poll_and_apply_quiesced(&mut sess2, &mut mock2, true, |_, _| true, |_| {})
+            .is_none());
+    }
+
+    #[test]
+    fn hbm_deferred_step_canary_refusal_before_write_never_schedules_deferred_rollback() {
+        // PMC_BOOT_0 reads: 1-2 begin survey, 3-4 step survey, 5 pre-write canary (fails once).
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 5, 6, u32::MAX);
+        let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
+        let mut deferred = HbmDeferredStep::new();
+        assert!(deferred.record_user_write(80, &mut sess));
+
+        // Even if traffic resumes and vetoes Rollback after the pre-write canary failure,
+        // the target was never written: keep the unchanged verified clock (`SurveyFailed`)
+        // and do NOT queue deferred rollback.
+        let out = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut gpu,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .expect("canary failure should return FailedRolledBack / SurveyFailed");
+        assert_eq!(out.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::SurveyFailed);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
+        assert_eq!(deferred.pending_rollback, None);
+    }
+
+    #[test]
+    fn hbm_deferred_step_allows_immediate_rollback_when_target_gate_changes() {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 74, |_| {});
+        let mut deferred = HbmDeferredStep::new();
+        assert!(deferred.record_user_write(82, &mut sess));
+        // Target write fails lock after writing 82; meanwhile operator changed sysfs or an
+        // instability arrived so `Target` would now return false, yet GPU is still quiescent
+        // so `Rollback` returns true and rolls back immediately without entering ClockUnknown.
+        struct FailOnlyFirstWrite {
+            base: MockGv100,
+            writes_seen: u32,
+        }
+        impl RegisterIo for FailOnlyFirstWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes_seen += 1;
+                    self.base.cfg = if self.writes_seen == 1 {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut flaky = FailOnlyFirstWrite {
+            base: mock,
+            writes_seen: 0,
+        };
+        let mut target_valid = true;
+        let out = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut flaky,
+                true,
+                |_, phase| match phase {
+                    HbmWritePhase::Target => {
+                        let ok = target_valid;
+                        target_valid = false; // policy/instability changed right after target check
+                        ok
+                    }
+                    HbmWritePhase::Rollback => true, // GPU still quiescent
+                },
+                |_| {},
+            )
+            .expect("immediate rollback should succeed when GPU stays quiescent");
+        assert_eq!(out.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(deferred.pending_rollback, None);
+    }
+
+    #[test]
+    fn hbm_deferred_step_passive_map_removal_preserves_pending_ecc_backoff_and_failed_rollback_enqueues_retry(
+    ) {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 82, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        let mut deferred = HbmDeferredStep::new();
+
+        // Queue ECC backoff (required rung = 78).
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(deferred.pending_backoff);
+
+        // Passive fallback to 80 (e.g. removing per-BDF override while global target is 80)
+        // is weaker than safety rung 78: must NOT erase pending_backoff or queue 80 ahead of it.
+        deferred.record_user_request(80, &mut sess);
+        assert!(deferred.pending_backoff);
+        assert_eq!(deferred.pending_user_ndiv, None);
+        assert_eq!(sess.backoff.user_ndiv, 80);
+
+        // Now fail BOTH target write and immediate rollback with lock failure (not PreWriteBusy):
+        // deferred rollback must still be queued so a later idle tick can recover once lock clears.
+        struct FailFirstTwoWrites {
+            base: MockGv100,
+            writes: usize,
+        }
+        impl RegisterIo for FailFirstTwoWrites {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes += 1;
+                    self.base.cfg = if self.writes <= 2 {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut flaky = FailFirstTwoWrites {
+            base: mock,
+            writes: 0,
+        };
+        let out = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut flaky, true, |_, _| true, |_| {})
+            .expect("step should run");
+        assert!(matches!(
+            out.status,
+            HbmUnlockStatus::FailedUnverified { .. }
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert!(deferred.pending_rollback.is_some());
+
+        // Next quiescent tick recovers the deferred rollback and restores ClockUnknown -> RolledBack.
+        let out2 = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut flaky, true, |_, _| true, |_| {})
+            .expect("deferred rollback retry should run");
+        assert_eq!(out2.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
+        assert_eq!(deferred.pending_rollback, None);
+    }
+
+    #[test]
+    fn hbm_deferred_step_bottom_rung_passive_decrease_and_prewrite_canary_refusal() {
+        // At NDIV 65 (bottom ECC rung), queue ECC on a busy tick, then remove an override
+        // of 65 to expose a lower global target of 60: passive decrease must be queued and applied.
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 65, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 65);
+        assert_eq!(sess.backoff.user_ndiv, 65);
+        let mut deferred = HbmDeferredStep::new();
+
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(deferred.pending_backoff);
+
+        deferred.record_user_request(60, &mut sess);
+        assert_eq!(deferred.pending_user_ndiv, Some(60));
+        let out = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_, _| true, |_| {})
+            .expect("65 -> 60 passive decrease must run");
+        assert!(matches!(out.status, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 60));
+        assert_eq!(sess.backoff.active_ndiv, 60);
+        assert!(!deferred.pending_backoff);
+
+        // Pre-write canary refusal during live target step skips rollback completely
+        // (zero writes to HBMPLL_COEFF_MC) and keeps SurveyFailed without deferred rollback.
+        struct FailCanaryBeforeTargetWrite {
+            base: MockGv100,
+            boot0_reads: usize,
+            coeff_writes: usize,
+        }
+        impl RegisterIo for FailCanaryBeforeTargetWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_BOOT_0 {
+                    self.boot0_reads += 1;
+                    // Reads 1..=2 succeed for initial canary + survey; read 3 is the canary
+                    // inside `program_coeff_guarded` right before writing the target.
+                    if self.boot0_reads == 3 {
+                        return Ok(0);
+                    }
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.coeff_writes += 1;
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut canary_io = FailCanaryBeforeTargetWrite {
+            base: mock,
+            boot0_reads: 0,
+            coeff_writes: 0,
+        };
+        let (st, fault, retry) =
+            set_gv100_hbm_ndiv_guarded(&mut canary_io, 74, None, |_, _| true, |_| {})
+                .expect("pre-write canary refusal returns Some");
+        assert_eq!(canary_io.coeff_writes, 0);
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert!(fault.is_some());
+        assert_eq!(retry, None);
+
+        // Inherited ClockUnknown must stay unverified when a fresh session hits SurveyFailed.
+        let mut dead_io = MockGv100::new(65);
+        dead_io.boot0 = 0;
+        let (failed_sess, _) = HbmSession::begin(&mut dead_io, 78, |_| {});
+        assert_eq!(failed_sess.state, HbmSessionState::SurveyFailed);
+        assert_eq!(failed_sess.current_khz, 0);
+        assert!(!failed_sess.is_clock_verified(true));
+        assert!(failed_sess.is_clock_verified(false));
+
+        // Exhausting automatic deferred rollback retries leaves ClockUnknown, and an
+        // explicit operator baseline request (`0`) rearms bounded recovery once the fault clears.
+        struct FailForNWrites {
+            base: MockGv100,
+            writes: usize,
+            fail_until: usize,
+        }
+        impl RegisterIo for FailForNWrites {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes += 1;
+                    self.base.cfg = if self.writes <= self.fail_until {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut recover_io = FailForNWrites {
+            base: MockGv100::new(65),
+            writes: 0,
+            fail_until: 5, // target + immediate rollback + 3 automatic deferred retries
+        };
+        let (mut sess2, _) = HbmSession::begin(&mut recover_io.base, 74, |_| {});
+        let mut def2 = HbmDeferredStep::new();
+        assert!(def2.record_user_write(82, &mut sess2));
+        // Initial target + immediate rollback fail -> ClockUnknown with pending_rollback.
+        let _ = def2
+            .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+            .expect("initial step fails unverified");
+        assert_eq!(sess2.state, HbmSessionState::ClockUnknown);
+        assert!(def2.pending_rollback.is_some());
+        for _ in 0..MAX_DEFERRED_ROLLBACK_RETRIES {
+            let _ = def2
+                .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+                .expect("deferred rollback retry");
+        }
+        assert_eq!(sess2.state, HbmSessionState::ClockUnknown);
+        assert_eq!(def2.pending_rollback, None);
+        // Non-baseline write stays write-inhibited and does not rearm rollback.
+        assert!(!def2.record_user_write(82, &mut sess2));
+        assert_eq!(def2.pending_rollback, None);
+        // Explicit baseline request (`0`) rearms rollback recovery and clears ClockUnknown.
+        assert!(!def2.record_user_write(0, &mut sess2));
+        assert_eq!(def2.pending_rollback, sess2.baseline);
+        let recovered = def2
+            .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+            .expect("rearmed baseline recovery should run");
+        assert_eq!(recovered.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess2.state, HbmSessionState::RolledBack);
+        assert_eq!(def2.pending_rollback, None);
+    }
+
+    #[test]
+    fn dbe_triggers_immediate_active_quiesce_and_reverts_straight_to_stock() {
+        let mut io = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        let mut def = HbmDeferredStep::new();
+
+        // DBE while busy: immediately demands active quiesce (0 ticks waited).
+        def.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(def.dbe_urgent);
+        assert!(def.needs_active_quiesce(&sess));
+        // While organic idle is false, poll_and_apply_quiesced defers without writing PLL.
+        assert!(def
+            .poll_and_apply_quiesced(&mut sess, &mut io, false, |_, _| true, |_| {})
+            .is_none());
+        // Once actively quiesced, DBE reverts straight from 82 -> STOCK_V100_NDIV (65),
+        // skipping intermediate rungs, and locks ceiling_ndiv at 65.
+        let out = def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .expect("DBE backoff must apply once quiesced");
+        assert_eq!(sess.backoff.active_ndiv, STOCK_V100_NDIV);
+        assert_eq!(sess.backoff.ceiling_ndiv, STOCK_V100_NDIV);
+        assert!(!def.dbe_urgent);
+        assert!(!def.pending_backoff);
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccDbe.bit());
+        // Passive polling of v100_hbm_ndiv=82 does not re-raise above 65.
+        def.record_user_request(82, &mut sess);
+        assert!(def.pending_user_ndiv.is_none());
+        assert!(def.record_user_write(82, &mut sess));
+        let busy = def.poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| false, |_| {});
+        assert!(busy.is_none());
+        def.record_user_request(82, &mut sess);
+        assert_eq!(def.pending_user_ndiv, Some(82));
+        assert!(def.pending_user_explicit);
+        assert!(def
+            .poll_and_apply(&mut sess, &mut io, true, |_| {})
+            .is_some());
+        assert_eq!(sess.current_khz, 1_107_000);
+        assert_eq!(io.writes, 3);
+    }
+
+    #[test]
+    fn sbe_backoff_triggers_active_quiesce_after_bounded_busy_ticks() {
+        let mut io = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        let mut def = HbmDeferredStep::new();
+        def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(!def.dbe_urgent);
+        for _ in 0..(MAX_SBE_DEFER_TICKS - 1) {
+            def.observe_busy_tick();
+            assert!(!def.needs_active_quiesce(&sess));
+        }
+        def.observe_busy_tick();
+        assert!(def.needs_active_quiesce(&sess));
+        let out = def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .expect("SBE backoff applies after bounded deferral");
+        assert_eq!(sess.backoff.active_ndiv, 78);
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(def.pending_backoff_ticks, 0);
+    }
+
+    /// A Quadro GV100 starts at 63, below the ladder's last rung: single-bit errors must end
+    /// there and not at the Tesla default 65, and not go on below it.
+    #[test]
+    fn sbe_backoff_ends_at_a_baseline_below_the_ladder() {
+        let mut io = MockGv100::new(63);
+        let (mut sess, _) = HbmSession::begin(&mut io, 67, |_| {});
+        let mut def = HbmDeferredStep::new();
+        for want in [65, 63] {
+            def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+            for _ in 0..MAX_SBE_DEFER_TICKS {
+                def.observe_busy_tick();
+            }
+            assert!(def.needs_active_quiesce(&sess));
+            assert!(def
+                .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+                .is_some());
+            assert_eq!(sess.backoff.active_ndiv, want);
+            assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), want);
+        }
+        def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(!def.needs_active_quiesce(&sess));
+        assert!(def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .is_none());
+        assert_eq!(sess.backoff.active_ndiv, 63);
+
+        assert!(sess.on_user_write(&mut io, 67, |_| {}).is_some());
+        assert!(sess.on_instability(&mut io, |_| {}).is_some());
+        assert_eq!(sess.backoff.active_ndiv, 65);
+        assert!(sess.on_user_request(&mut io, 0, |_| {}).is_some());
+        assert_eq!(sess.backoff.user_ndiv, 0);
+        assert_eq!(sess.backoff.ceiling_ndiv, 63);
+        assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
+    }
+
+    #[test]
+    fn v100s_backoff_at_factory_or_refused_pll_keeps_the_verified_clock() {
+        use HbmBackoffReason::{EccDbe, EccSbe};
+        for (ndiv, reason) in [(82, EccSbe), (82, EccDbe), (84, EccDbe), (78, EccDbe)] {
+            let mut io = MockGv100::new(ndiv);
+            if ndiv == 78 {
+                io.coeff = [0x0001_4e03; FBPA_COUNT];
+            }
+            let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+            session.set_backoff_device_id((ndiv != 78).then_some(0x1df6));
+            let before = session.backoff;
+            let refusal = (ndiv != 82).then_some(HbmOutcome::NonStockPll);
+            let direct = session.on_instability(&mut io, |_| {});
+            assert_eq!(direct.map(|st| session.outcome(st)), refusal);
+            assert_eq!(session.backoff, before);
+            let mut deferred = HbmDeferredStep::new();
+            deferred.record_instability(&mut session, reason.bit());
+            for _ in 0..MAX_SBE_DEFER_TICKS {
+                deferred.observe_busy_tick();
+            }
+            assert_eq!(deferred.needs_active_quiesce(&session), refusal.is_some());
+            let out = deferred.poll_and_apply(&mut session, &mut io, true, |_| {});
+            assert_eq!(out.map(|out| session.outcome(out.status)), refusal);
+            assert_eq!(session.backoff, before);
+            assert_eq!(io.writes, 0);
+            if ndiv == 78 {
+                assert!(deferred.record_user_write(82, &mut session));
+            }
+            deferred.record_instability(&mut session, reason.bit());
+            assert!(!deferred.has_pending_hw_step(&session));
+        }
+    }
+
+    #[test]
+    fn live_user_write_satisfying_pending_backoff_preserves_active_quiesce_deadline() {
+        let mut io = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        let mut def = HbmDeferredStep::new();
+
+        // SBE first, then watchdog/operator writes 0 (stock 65 <= safety rung 78):
+        // pending_backoff and its 5-tick active-quiesce deadline MUST survive (#2062).
+        def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        def.observe_busy_tick();
+        assert!(def.record_user_write(0, &mut sess));
+        assert!(def.pending_backoff);
+        assert_eq!(def.pending_backoff_reasons, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(def.pending_backoff_ticks, 1);
+        for _ in 1..MAX_SBE_DEFER_TICKS {
+            def.record_user_request(0, &mut sess);
+            def.observe_busy_tick();
+        }
+        assert!(def.needs_active_quiesce(&sess));
+        let out = def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .expect("quiesced write to stock 65 should apply");
+        assert_eq!(sess.backoff.active_ndiv, STOCK_V100_NDIV);
+        assert!(!def.pending_backoff);
+        assert_eq!(def.pending_backoff_ticks, 0);
+        assert!(matches!(
+            out.status,
+            HbmUnlockStatus::Unlocked { from, to, .. }
+                if from.ndiv() == 82 && to.ndiv() == STOCK_V100_NDIV
+        ));
+
+        // DBE first, then explicit write 0: dbe_urgent stays true so active quiesce is immediate.
+        let mut io2 = MockGv100::new(65);
+        let (mut sess2, _) = HbmSession::begin(&mut io2, 82, |_| {});
+        let mut def2 = HbmDeferredStep::new();
+        def2.record_instability(&mut sess2, HbmBackoffReason::EccDbe.bit());
+        assert!(def2.record_user_write(0, &mut sess2));
+        assert!(def2.pending_backoff);
+        assert!(def2.dbe_urgent);
+        assert!(def2.needs_active_quiesce(&sess2));
+
+        // Explicit write weaker than the safety rung (80 when SBE at 82 requires <= 78) still
+        // supersedes pending_backoff and resets the deadline and urgency flags.
+        let mut io3 = MockGv100::new(65);
+        let (mut sess3, _) = HbmSession::begin(&mut io3, 82, |_| {});
+        let mut def3 = HbmDeferredStep::new();
+        def3.record_instability(&mut sess3, HbmBackoffReason::EccSbe.bit());
+        def3.observe_busy_tick();
+        assert!(def3.record_user_write(80, &mut sess3));
+        assert!(!def3.pending_backoff);
+        assert_eq!(def3.pending_backoff_reasons, 0);
+        assert_eq!(def3.pending_backoff_ticks, 0);
+        assert!(!def3.dbe_urgent);
+        assert!(!def3.needs_active_quiesce(&sess3));
+    }
+
+    #[test]
+    fn quiesce_abort_log_rate_limits_same_reason_and_logs_reason_changes() {
+        let mut def = HbmDeferredStep::new();
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
+            Some(1)
+        );
+        for _ in 2..QUIESCE_ABORT_LOG_INTERVAL_TICKS {
+            assert_eq!(
+                def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
+                None
+            );
+        }
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
+            Some(QUIESCE_ABORT_LOG_INTERVAL_TICKS)
+        );
+        // Switching abort reason logs immediately with a fresh streak, including transitioning
+        // from an immediate PGRAPH status read failure to an actual drain timeout.
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphStatusReadFailed),
+            Some(1)
+        );
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
+            Some(1)
+        );
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PreWriteBusy),
+            Some(1)
+        );
+        def.clear_quiesce_abort();
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PreWriteBusy),
+            Some(1)
+        );
     }
 }

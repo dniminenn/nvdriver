@@ -82,6 +82,25 @@ int main(void)
     struct nv_rs_pci *lease = NULL;
     struct resource child_fb = {0};
 
+    /* A 64-bit BAR0 shifts the PF resource indices. BAR1 failure must not
+     * prevent BAR3 reassignment, and an untouched BAR3 must stay untouched. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    const int bar1 = nv_rs_pci_bar_index(&p, 1);
+    const int bar3 = nv_rs_pci_bar_index(&p, 2);
+    const int failures[] = {-1, bar1, bar3};
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; i++) {
+        pf_fail_bar = failures[i];
+        dev_debugs = pf_assign_count = 0;
+        nv_rs_pci_reassign_moved_bars(&p, bar1, bar3, true);
+        CHECK(pf_assign_count == 2 && pf_assign_history[0] == 2 && pf_assign_history[1] == 4);
+        CHECK(dev_debugs == (pf_fail_bar >= 0));
+    }
+    pf_fail_bar = bar3;
+    dev_debugs = pf_assign_count = 0;
+    nv_rs_pci_reassign_moved_bars(&p, bar1, bar3, false);
+    CHECK(pf_assign_count == 1 && pf_assign_history[0] == 2 && !dev_debugs);
+
     /* 1. Default VGA primary GPU: never disables PCI_COMMAND_MEMORY or releases BAR1/BAR3. */
     p = base_rebar_dev();
     reset_rebar_mocks(&p);
@@ -132,6 +151,68 @@ int main(void)
     CHECK(rebar_cmd_writes == 0 && rebar_releases == 0 && rebar_resize_calls == 0);
     CHECK(dev_infos == 0);
     nv_rs_pci_put(lease);
+
+    /* The current BAR is already the largest supported size, or ReBAR is hidden. */
+    {
+        const unsigned long masks[] = {
+            (1UL << 6) | (1UL << 7) | (1UL << 8),
+            1UL << 8,
+            0,
+        };
+        for (unsigned int i = 0; i < sizeof masks / sizeof masks[0]; i++) {
+            p = base_rebar_dev();
+            reset_rebar_mocks(&p);
+            rebar_possible_sizes = masks[i];
+            CHECK(!nv_rs_pci_open(&p, &lease));
+            CHECK(rebar_cmd_writes == 0 && rebar_releases == 0);
+            CHECK(rebar_resize_calls == 0 && rebar_assign_calls == 0);
+            CHECK(rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
+            CHECK(pci_resource_len(&p, 1) == (256ULL << 20));
+            CHECK(dev_infos == 0 && dev_warns == 0);
+            nv_rs_pci_put(lease);
+        }
+    }
+
+    /* A 64 MiB BAR grows to 256 MiB when the size mask permits it. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    set_bar_len(&p.resource[1], 64ULL << 20);
+    rebar_possible_sizes = (1UL << 6) | (1UL << 7) | (1UL << 8);
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 1 && rebar_resize_history[0] == 8);
+    CHECK(rebar_release_mask == ((1u << 1) | (1u << 3)));
+    CHECK(rebar_assign_calls == 1 && pci_resource_len(&p, 1) == (256ULL << 20));
+    CHECK(!(p.resource[1].flags & IORESOURCE_UNSET) && !(p.resource[3].flags & IORESOURCE_UNSET));
+    CHECK(rebar_cmd_writes == 2 && rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
+    CHECK(dev_warns == 0);
+    nv_rs_pci_put(lease);
+
+    /* With no room for larger sizes, retain the original BARs and command. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_enospc_above_size = 8;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 2 && rebar_resize_history[0] == 14 && rebar_resize_history[1] == 12);
+    CHECK(rebar_release_mask == ((1u << 1) | (1u << 3)) && rebar_assign_calls == 1);
+    CHECK(pci_resource_len(&p, 1) == (256ULL << 20));
+    CHECK(pci_resource_len(&p, 3) == (32ULL << 20));
+    CHECK(!(p.resource[1].flags & IORESOURCE_UNSET) && !(p.resource[3].flags & IORESOURCE_UNSET));
+    CHECK(rebar_cmd_writes == 2 && rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
+    CHECK(dev_warns == 0);
+    nv_rs_pci_put(lease);
+
+    CHECK(pci_rebar_bytes_to_size(512ULL << 10) == 0);
+    CHECK(pci_rebar_bytes_to_size(65ULL << 20) == 7);
+    CHECK(pci_rebar_bytes_to_size(1ULL << 51) == 31);
+
+    /* The resize mock rejects enabled memory decoding and unsupported sizes. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.resource[1].flags |= IORESOURCE_UNSET;
+    CHECK(pci_resize_resource(&p, 1, 12) == -EBUSY);
+    rebar_pci_cmd &= ~PCI_COMMAND_MEMORY;
+    CHECK(pci_resize_resource(&p, 1, 7) == -EINVAL);
+    CHECK(pci_resource_len(&p, 1) == (256ULL << 20));
 
     /* 6. Non-primary GPU with -ENOSPC on 16G falls back to 4G and restores PCI_COMMAND. */
     p = base_rebar_dev();

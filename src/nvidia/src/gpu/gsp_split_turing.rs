@@ -4,20 +4,28 @@
 //!  - the engines the kernel side exposes (`kceUpdateClassDB_KERNEL`, `kernel_ce.c:618-657`: the copy engines GSP-RM
 //!    reports stubbed leave the class DB; `gpuUpdateEngineTable_IMPL`, `gpu.c:4891`: an engine without a class is
 //!    not listed). A TU116 has five copy engines (COPY0..COPY4, `gpuGetEngClassDescriptorList_TU116`:
-//!    `TURING_DMA_COPY_A` on CE0..CE4) and no SEC2 class.
+//!    `TURING_DMA_COPY_A` on CE0..CE4) and no SEC2 class (an AD10x has one: see `ExposurePolicy`).
 
 /// `NV2080_ENGINE_TYPE_SEC2`.
 const ENGINE_SEC2: u32 = 0x26;
 /// `NV2080_ENGINE_TYPE_COPY0` and the copy engines of `NV2080_ENGINE_TYPE_COPY_SIZE`.
 const ENGINE_COPY0: u32 = 9;
 const ENGINE_COPIES: u32 = 10;
+/// Copy-engine stub mask matching [`ExposurePolicy::LegacySplit`] (COPY4 = CE index 4).
+pub const LEGACY_SPLIT_STUBBED_CE_MASK: u32 = 1 << (0xd - ENGINE_COPY0);
 
 /// Existing engine advertisement policy, selected by the runtime's
 /// verified class database mode. No inferred engine availability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExposurePolicy {
     LegacySplit,
-    ClassDatabase { stubbed_ce_mask: u32 },
+    /// Every engine of the caps with a class, but the copy engines in
+    /// `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask`; SEC2 only when the chip's class table has a SEC2 class
+    /// (`sec2_class`: none on a TU116 [S]; 0xb6b9 / 0x95a1 on an AD10x [O], whose stock GET_ENGINES_V2 lists 0x26).
+    ClassDatabase {
+        stubbed_ce_mask: u32,
+        sec2_class: bool,
+    },
 }
 
 /// One immutable view of the reported topology for a control reply.
@@ -29,17 +37,15 @@ const COPY_MASK: u32 = (1 << ENGINE_COPIES) - 1;
 
 impl ExposedEngines {
     pub const fn from_report(caps: &[u32; 3], policy: ExposurePolicy) -> Self {
-        let removed = match policy {
-            ExposurePolicy::LegacySplit => 1 << 0xd,
-            ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
-                (stubbed_ce_mask & COPY_MASK) << ENGINE_COPY0
-            }
+        let (removed, sec2) = match policy {
+            ExposurePolicy::LegacySplit => (LEGACY_SPLIT_STUBBED_CE_MASK << ENGINE_COPY0, false),
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask,
+                sec2_class,
+            } => ((stubbed_ce_mask & COPY_MASK) << ENGINE_COPY0, sec2_class),
         };
-        Self([
-            caps[0] & !removed,
-            caps[1] & !(1 << (ENGINE_SEC2 - 32)),
-            caps[2],
-        ])
+        let sec2_removed = if sec2 { 0 } else { 1 << (ENGINE_SEC2 - 32) };
+        Self([caps[0] & !removed, caps[1] & !sec2_removed, caps[2]])
     }
 
     pub const fn contains(self, t: u32) -> bool {
@@ -51,36 +57,47 @@ impl ExposedEngines {
     }
 }
 
-/// Compatibility accessor for the original class-database path.
+/// Compatibility accessor for the original class-database path (no SEC2 class: a TU1xx).
 pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bool {
-    ExposedEngines::from_report(caps, ExposurePolicy::ClassDatabase { stubbed_ce_mask }).contains(t)
+    ExposedEngines::from_report(
+        caps,
+        ExposurePolicy::ClassDatabase {
+            stubbed_ce_mask,
+            sec2_class: false,
+        },
+    )
+    .contains(t)
 }
 
 /// Compact an existing GET_ENGINES_V2 reply without rewriting its
 /// unchanged prefix. Preserve firmware order, duplicates, and the unused
 /// tail; truncate an overreported count to the actual available words.
 pub fn filter_engine_list(engines: ExposedEngines, p: &mut [u8]) {
-    use crate::le::idx;
-    if p.len() < 4 {
+    filter_counted_list(p, |t| engines.contains(t));
+}
+
+/// Compact a count followed by u32 words, zeroing only the vacated entries.
+pub fn filter_counted_list(p: &mut [u8], keep: impl Fn(u32) -> bool) {
+    let Some((header, body)) = p.split_first_chunk_mut::<4>() else {
         return;
-    }
-    let reported = idx::u32(p, 0);
-    let n = (reported as usize).min((p.len() - 4) / 4);
+    };
+    let reported = crate::le::idx::u32(header, 0);
+    let (entries, _) = body.as_chunks_mut::<4>();
+    let n = (reported as usize).min(entries.len());
+    let entries = &mut entries[..n];
     let mut k = 0;
     for i in 0..n {
-        let t = idx::u32(p, 4 + 4 * i);
-        if engines.contains(t) {
+        let entry = entries[i];
+        if keep(crate::le::idx::u32(&entry, 0)) {
             if k != i {
-                idx::put_u32(p, 4 + 4 * k, t);
+                entries[k] = entry;
             }
             k += 1;
         }
     }
-    if k != n {
-        idx::zero(&mut p[4 + 4 * k..4 + 4 * n]);
-    }
+    crate::le::idx::zero(&mut body[k * 4..n * 4]);
     if k as u32 != reported {
-        idx::put_u32(p, 0, k as u32);
+        crate::le::idx::put_u32(header, 0, k as u32);
     }
 }
 
@@ -116,7 +133,7 @@ pub fn filter_ce_caps(engines: ExposedEngines, assign_sysmem: bool, p: &mut [u8]
         if let Some(i) = rd {
             p[2 * i] |= 4;
         }
-        if let Some(i) = wr {
+        if let Some(i) = wr.or(rd) {
             p[2 * i] |= 8;
         }
     }
@@ -146,6 +163,26 @@ pub fn stubbed_without_runlist_flags(
     stubbed_with_lookup(stubbed_ce_mask, caps, |t| valid[t])
 }
 
+/// Resolve the copy-engine stub mask after `CE_UPDATE_CLASS_DB` and runlist discovery.
+///
+/// When `ce_class_db` is `false` (conservative non-GA100 Ampere fallback after an unconfirmed
+/// `CE_UPDATE_CLASS_DB` reply), mirror [`ExposurePolicy::LegacySplit`] (`COPY4`) into the stub
+/// mask and still exclude any reported copy engine without a valid runlist so VF advertisement
+/// cannot expose a copy engine that the PF hides or cannot submit work to.
+pub fn resolve_ce_stubbed_mask(
+    ce_class_db: bool,
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    valid: &[bool; 64],
+) -> u32 {
+    let base = if ce_class_db {
+        stubbed_ce_mask
+    } else {
+        stubbed_ce_mask | LEGACY_SPLIT_STUBBED_CE_MASK
+    };
+    stubbed_without_runlist_flags(base, caps, valid)
+}
+
 #[inline]
 fn stubbed_with_lookup(
     stubbed_ce_mask: u32,
@@ -163,6 +200,34 @@ fn stubbed_with_lookup(
         }
     }
     result
+}
+
+/// The engine types of the stock GET_ENGINES_V2 reply [O] (`captures/gfx580/ad106m-engines-stock-580.json`, record
+/// 182), checked like the class-list capture: command, status, length and count.
+#[cfg(test)]
+pub(crate) fn stock_ad106m_engines() -> [u32; 10] {
+    let json = include_str!("../../../../captures/gfx580/ad106m-engines-stock-580.json");
+    let rec = json.split_once("\"182\": {").expect("no record 182").1;
+    let rec = &rec[..rec.find('}').expect("record 182 unterminated")];
+    assert!(
+        rec.contains("\"cmd\": \"0x20800170\""),
+        "not GET_ENGINES_V2"
+    );
+    assert!(rec.contains("\"rc\": 0,"), "record 182 failed");
+    let hex = rec.split_once("\"pout\": \"").expect("no pout").1;
+    let hex = &hex[..hex.find('"').expect("pout unterminated")];
+    assert!(
+        hex.len() >= 2 * 4 * 11,
+        "pout shorter than count + 10 engines"
+    );
+    let word = |i: usize| {
+        (0..4).fold(0u32, |a, k| {
+            a | u32::from_str_radix(&hex[8 * i + 2 * k..8 * i + 2 * k + 2], 16).expect("hex")
+                << (8 * k)
+        })
+    };
+    assert_eq!(word(0), 10);
+    core::array::from_fn(|i| word(1 + i))
 }
 
 #[cfg(test)]
@@ -192,6 +257,34 @@ mod tests {
     }
 
     #[test]
+    fn sec2_follows_the_class_table() {
+        // AD106M [O]: with the SEC2 class, the exposed engines are exactly the stock reply, SEC2 (0x26) included
+        let list = stock_ad106m_engines();
+        let mut caps = [0u32; 3];
+        for e in list {
+            caps[(e / 32) as usize] |= 1 << (e % 32);
+        }
+        assert!(list.contains(&ENGINE_SEC2));
+        let with = |caps: &[u32; 3], sec2_class| {
+            ExposedEngines::from_report(
+                caps,
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: 0,
+                    sec2_class,
+                },
+            )
+        };
+        for t in 0..100u32 {
+            assert_eq!(with(&caps, true).contains(t), list.contains(&t), "{t:#x}");
+        }
+        // without the class (TU116 [S], unverified chips) SEC2 alone goes
+        assert!(!with(&caps, false).contains(0x26));
+        assert!(with(&caps, false).contains(0x33));
+        // the class does not conjure an engine the caps lack
+        assert!(!with(&[0, 0, 0], true).contains(0x26));
+    }
+
+    #[test]
     fn copy_engines_without_a_runlist_are_not_exposed() {
         let caps = [0x0808_3e02u32, 0, 0];
         // every copy engine of the caps has a runlist: nothing added
@@ -217,22 +310,35 @@ mod tests {
             caps[(seed / 32) as usize] = 1 << (seed % 32);
             for policy in [
                 ExposurePolicy::LegacySplit,
-                ExposurePolicy::ClassDatabase { stubbed_ce_mask: 0 },
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: 0,
+                    sec2_class: false,
+                },
+                ExposurePolicy::ClassDatabase {
+                    stubbed_ce_mask: 0,
+                    sec2_class: true,
+                },
                 ExposurePolicy::ClassDatabase {
                     stubbed_ce_mask: 0x555,
+                    sec2_class: false,
                 },
                 ExposurePolicy::ClassDatabase {
                     stubbed_ce_mask: u32::MAX,
+                    sec2_class: false,
                 },
             ] {
                 let actual = ExposedEngines::from_report(&caps, policy);
                 for t in (0..100u32).chain([u32::MAX]) {
                     let old = t < 96
-                        && t != 0x26
                         && match policy {
-                            ExposurePolicy::LegacySplit => t != 0xd,
-                            ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
-                                !((9..19).contains(&t) && stubbed_ce_mask & (1 << (t - 9)) != 0)
+                            ExposurePolicy::LegacySplit => t != 0xd && t != 0x26,
+                            ExposurePolicy::ClassDatabase {
+                                stubbed_ce_mask,
+                                sec2_class,
+                            } => {
+                                (sec2_class || t != 0x26)
+                                    && !((9..19).contains(&t)
+                                        && stubbed_ce_mask & (1 << (t - 9)) != 0)
                             }
                         }
                         && caps[(t / 32) as usize] & (1 << (t % 32)) != 0;
@@ -314,6 +420,7 @@ mod tests {
                         ExposurePolicy::LegacySplit,
                         ExposurePolicy::ClassDatabase {
                             stubbed_ce_mask: 0x155,
+                            sec2_class: false,
                         },
                     ] {
                         let engines =
@@ -374,6 +481,7 @@ mod tests {
                 ExposurePolicy::LegacySplit,
                 ExposurePolicy::ClassDatabase {
                     stubbed_ce_mask: 0x155,
+                    sec2_class: false,
                 },
             ] {
                 let caps = [mask << 9, u32::MAX, 0];
@@ -397,9 +505,9 @@ mod tests {
                                 && (mask & (1 << i) != 0)
                                 && match policy {
                                     ExposurePolicy::LegacySplit => i != 4,
-                                    ExposurePolicy::ClassDatabase { stubbed_ce_mask } => {
-                                        stubbed_ce_mask & (1 << i) == 0
-                                    }
+                                    ExposurePolicy::ClassDatabase {
+                                        stubbed_ce_mask, ..
+                                    } => stubbed_ce_mask & (1 << i) == 0,
                                 };
                             if !eligible {
                                 a[2 * i] = 0;
@@ -422,7 +530,7 @@ mod tests {
                             if let Some(i) = rd {
                                 a[2 * i] |= 4;
                             }
-                            if let Some(i) = wr {
+                            if let Some(i) = wr.or(rd) {
                                 a[2 * i] |= 8;
                             }
                         }
@@ -440,5 +548,56 @@ mod tests {
             &mut short,
         );
         assert_eq!(short, [0xa5; 135]);
+    }
+
+    #[test]
+    fn resolve_ce_stubbed_mask_mirrors_legacy_split_and_missing_runlists_when_unconfirmed() {
+        // GR0 + COPY0..COPY4 reported in engineCaps[0].
+        let caps = [0x0000_3e02u32, 0, 0];
+        let mut valid = [false; 64];
+        valid[1] = true; // GR0
+        valid[9] = true; // COPY0
+        valid[10] = true; // COPY1
+        valid[11] = true; // COPY2
+                          // COPY3 (12) and COPY4 (13) have no valid runlist.
+
+        // Unconfirmed non-GA100 Ampere fallback (`ce_class_db = false`):
+        // must hide COPY4 (LegacySplit) AND any CE without a valid runlist (COPY3).
+        let fallback = resolve_ce_stubbed_mask(false, 0, &caps, &valid);
+        assert_eq!(fallback, (1 << 3) | LEGACY_SPLIT_STUBBED_CE_MASK);
+
+        // Even if COPY4 had a valid runlist, `ce_class_db = false` still hides COPY4
+        // so VF advertisement matches PF's `ExposurePolicy::LegacySplit`.
+        valid[12] = true;
+        valid[13] = true;
+        let fallback_all_runlists = resolve_ce_stubbed_mask(false, 0, &caps, &valid);
+        assert_eq!(fallback_all_runlists, LEGACY_SPLIT_STUBBED_CE_MASK);
+
+        // Confirmed class DB (`ce_class_db = true`) preserves firmware mask unchanged
+        // when all reported copy engines have valid runlists.
+        assert_eq!(resolve_ce_stubbed_mask(true, 0, &caps, &valid), 0);
+        assert_eq!(resolve_ce_stubbed_mask(true, 1 << 2, &caps, &valid), 1 << 2);
+    }
+
+    #[test]
+    fn single_async_ce_gets_both_sysmem_read_and_write() {
+        // GB206 (RTX 5060 Ti) reports GR0, COPY0 (GRCE), COPY4 (single async CE), and stubbed COPY7.
+        let engines = ExposedEngines::from_report(
+            &[0x0809_2202, 0, 0],
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask: 0x80,
+                // only the AD106 class list sets it (`class_list_580_boot`); this report has no SEC2 either
+                sec2_class: false,
+            },
+        );
+        let mut p = [0u8; 0x88];
+        p[0] = 0x01; // COPY0 is GRCE (bit 0 set)
+        p[8] = 0x42; // COPY4 is the sole async CE (bit 0 clear)
+        p[14] = 0x42; // COPY7 is stubbed
+        filter_ce_caps(engines, true, &mut p);
+        assert_eq!(p[0], 0x01);
+        assert_eq!(p[8], 0x42 | 0x04 | 0x08);
+        assert_eq!(p[14], 0x00);
+        assert_eq!(&p[0x80..0x88], &(0x11u64).to_le_bytes());
     }
 }

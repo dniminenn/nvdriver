@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 R = Path(__file__).resolve().parent.parent
 HANDLE_OFFSETS = {0x2b: (0, 4, 8), 0x2a: (0, 4), 0x29: (0, 4, 8)}
@@ -63,7 +65,11 @@ def compare_records(original, rust):
 
     mapping = {}
     cases = []
-    for old, new in zip(orig_records, rust_records):
+    for index, (old, new) in enumerate(zip(orig_records, rust_records, strict=True), start=1):
+        if not isinstance(old, dict):
+            raise SystemExit(f"Original capture record {index} must be a JSON object")
+        if not isinstance(new, dict):
+            raise SystemExit(f"Rust capture record {index} must be a JSON object")
         issues = []
         req = int(old["request"], 16)
         kind = req & 255
@@ -155,8 +161,9 @@ def main(argv=None):
     p.add_argument("--rust", type=Path, default=R / "reports/software-controls-rust-live.json")
     p.add_argument("--out", type=Path, default=R / "reports/software-controls-live-comparison.json")
     a = p.parse_args(argv)
-    original = json.loads(a.original.read_text())
-    rust = json.loads(a.rust.read_text())
+    captures = {path: path.read_bytes() for path in dict.fromkeys((a.original, a.rust))}
+    original = json.loads(captures[a.original].decode("utf-8"))
+    rust = json.loads(captures[a.rust].decode("utf-8"))
     cases = compare_records(original, rust)
     report = {
         "passed": all(c["passed"] for c in cases),
@@ -164,7 +171,7 @@ def main(argv=None):
         "cases": cases,
         "case_count": len(cases),
         "source_sha256": {
-            str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in (a.original, a.rust)
+            str(path): hashlib.sha256(data).hexdigest() for path, data in captures.items()
         },
         "rust_module_identity": rust.get("module_identity"),
         "normalization": [
@@ -178,7 +185,14 @@ def main(argv=None):
         ],
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(report, indent=2) + "\n")
+    payload = json.dumps(report, indent=2) + "\n"
+    with a.out.open("a") as output:
+        info = os.fstat(output.fileno())
+        if any(os.path.samestat(info, path.stat()) for path in (a.original, a.rust)):
+            p.error("--out must not overwrite an input capture")
+        if stat.S_ISREG(info.st_mode):
+            output.truncate(0)
+        output.write(payload)
     print(json.dumps({
         "passed": report["passed"],
         "cases": len(cases),

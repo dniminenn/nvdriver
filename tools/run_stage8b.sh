@@ -23,7 +23,7 @@ STRACE_OUT="$OUT_DIR/stage8b-${TAG}.strace"
 echo "=== HEALTH CHECK ==="
 TAINT_BEFORE=$(cat /proc/sys/kernel/tainted)
 echo "tainted=$TAINT_BEFORE"
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
+if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
     echo "ABORT: D-state nvidia/nv_open_q task detected; refusing to touch GPUs."
     exit 1
 fi
@@ -33,7 +33,14 @@ echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 
 echo "=== STAGE 8B ($TAG) ==="
-DMESG_START_TS=$(sudo dmesg | awk 'END { if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); print s } else print 0 }')
+# Without a reliable cutoff an earlier run's note could authorize this restore.
+unset log
+log=$(sudo dmesg)
+DMESG_START_TS=$(printf '%s\n' "$log" | awk 'END {
+    if (!match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) exit 1
+    print substr($0, 2, RLENGTH - 2)
+}') || { echo "ABORT: cannot establish kernel log start time"; exit 1; }
+unset log
 sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null
 INSMOD_DONE=0
 teardown_nvidia_rs() {
@@ -86,13 +93,22 @@ if [ "$TEARDOWN_RC" -ne 0 ]; then
 fi
 trap - EXIT
 
-sudo dmesg | awk -v ts="$DMESG_START_TS" '{ if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); if ((s + 0) > (ts + 0)) print } }' | grep -E "nvidia_rs|$BDF" > "$DMESG_OUT" || true
+log=$(sudo dmesg)
+printf '%s\n' "$log" | awk -v ts="$DMESG_START_TS" -v gpu="$BDF" '
+    match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/) && substr($0, 2, RLENGTH - 2) + 0 > ts + 0 &&
+        (/nvidia_rs/ || index($0, gpu))' > "$DMESG_OUT"
+unset log
 
 echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
-if ! grep -q "4752001a 00000000" "$DMESG_OUT"; then
-    echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!"
+# Require the driver's own message and reject contradictory unload results.
+if ! awk -v gpu="$BDF" '
+    BEGIN { prefix = "nvidia_rs " gpu ": bringup note 4752001a " }
+    { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
+    index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }
+    END { exit !(seen && !failed) }' "$DMESG_OUT"; then
+    echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) of $BDF NOT observed!"
     echo "Leaving $BDF unbound. Do NOT open /dev/nvidia* on this GPU until root-caused."
     exit 2
 fi
@@ -102,7 +118,7 @@ sudo python3 tools/gpu_binding.py restore "$BDF" >/dev/null
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 TAINT_AFTER=$(cat /proc/sys/kernel/tainted)
 echo "tainted=$TAINT_AFTER"
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
+if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
     echo "WARNING: D-state nvidia/nv_open_q task detected after restore!"
     exit 3
 fi

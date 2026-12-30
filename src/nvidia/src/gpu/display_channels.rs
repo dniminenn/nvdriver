@@ -254,6 +254,11 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
+        ArchFamily::Kepler => {
+            // Kepler's class is metadata only.  No local allocation path
+            // accepts it yet, so fail closed if this helper is reached.
+            return DispUserArea { offset: 0, size: 0 };
+        }
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
@@ -779,6 +784,18 @@ pub enum DispIrqEventKind {
     Hotplug = 1,
     Vblank = 2,
     RgLine = 3,
+}
+
+impl DispIrqEventKind {
+    /// Decodes the `kind` number the C side passes.
+    pub const fn from_u32(kind: u32) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Hotplug),
+            2 => Some(Self::Vblank),
+            3 => Some(Self::RgLine),
+            _ => None,
+        }
+    }
 }
 
 /// Registered display IRQ callback slot (hotplug / vblank / RG-line).
@@ -2169,11 +2186,7 @@ impl DisplayEngineState {
         self.window_mask = window_mask;
         self.connected_display_mask = connected_display_mask;
         let n = edid.len().min(self.edid_data.len());
-        let mut i = 0;
-        while i < n {
-            self.edid_data[i] = core::hint::black_box(edid[i]);
-            i += 1;
-        }
+        crate::le::idx::copy(&mut self.edid_data[..n], &edid[..n]);
         self.edid_len = n as u16;
     }
 
@@ -3232,11 +3245,7 @@ impl DisplayEngineState {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 let sub_device = rd_u32(params, 0);
-                let mut i = 0;
-                while i < WINDOW_ASSIGN_PARAMS_SIZE {
-                    params[i] = core::hint::black_box(0u8);
-                    i += 1;
-                }
+                crate::le::idx::zero(&mut params[..WINDOW_ASSIGN_PARAMS_SIZE]);
                 wr_u32(params, 0, sub_device);
                 // NVKMS builds `headForWindow[]` from these masks and intersects
                 // `headsWithWindowsMask` with the head mask, clamping `numHeads`.
@@ -3316,13 +3325,8 @@ impl DisplayEngineState {
                     return Some(NV_ERR_NOT_SUPPORTED);
                 }
                 // The caller zeroes all 56 bytes; reproduce that so no stale
-                // stack data crosses back. black_box keeps LLVM from turning
-                // the loop into a memset call (banned in the kernel module).
-                let mut i = 0;
-                while i < core::mem::size_of::<Nv0073OrGetInfoParams>() {
-                    params[i] = core::hint::black_box(0u8);
-                    i += 1;
-                }
+                // stack data crosses back.
+                crate::le::idx::zero(&mut params[..core::mem::size_of::<Nv0073OrGetInfoParams>()]);
                 wr_u32(params, 0, sub_device);
                 wr_u32(params, 4, display_id);
                 // Emulated board: the HDMI connector hangs off SOR 0 in
@@ -3343,11 +3347,7 @@ impl DisplayEngineState {
                 }
                 let sub_device = rd_u32(params, 0);
                 let display_id = rd_u32(params, 4);
-                let mut i = 0;
-                while i < core::mem::size_of::<Nv0073DfpGetInfoParams>() {
-                    params[i] = core::hint::black_box(0u8);
-                    i += 1;
-                }
+                crate::le::idx::zero(&mut params[..core::mem::size_of::<Nv0073DfpGetInfoParams>()]);
                 wr_u32(params, 0, sub_device);
                 wr_u32(params, 4, display_id);
                 if (self.connected_display_mask & display_id) == 0 {
@@ -3370,11 +3370,9 @@ impl DisplayEngineState {
                 let sub_device = rd_u32(params, 0);
                 let display_id = rd_u32(params, 4);
                 // Same caller-visible zeroing contract as the status probe.
-                let mut i = 0;
-                while i < core::mem::size_of::<Nv0073GetConnectorDataParams>() {
-                    params[i] = core::hint::black_box(0u8);
-                    i += 1;
-                }
+                crate::le::idx::zero(
+                    &mut params[..core::mem::size_of::<Nv0073GetConnectorDataParams>()],
+                );
                 wr_u32(params, 0, sub_device);
                 wr_u32(params, 4, display_id);
                 if (self.connected_display_mask & display_id) == 0 {
@@ -3448,11 +3446,10 @@ impl DisplayEngineState {
                 }
                 let avail = params.len().saturating_sub(hdr_sz);
                 let copy_len = (self.edid_len as usize).min(avail);
-                let mut i = 0;
-                while i < copy_len {
-                    params[hdr_sz + i] = core::hint::black_box(self.edid_data[i]);
-                    i += 1;
-                }
+                crate::le::idx::copy(
+                    &mut params[hdr_sz..hdr_sz + copy_len],
+                    &self.edid_data[..copy_len],
+                );
                 wr_u32(params, 8, copy_len as u32);
                 Some(NV_OK)
             }
@@ -3502,11 +3499,8 @@ impl DisplayEngineState {
                     }
                     self.hdr10_active_mask |= display_id;
                 }
-                let mut i = 0;
-                while i < len && i < 36 {
-                    self.last_infoframe[i] = core::hint::black_box(pkt_slice[i]);
-                    i += 1;
-                }
+                let copy_len = len.min(36);
+                crate::le::idx::copy(&mut self.last_infoframe[..copy_len], &pkt_slice[..copy_len]);
                 self.last_infoframe_len = len as u8;
                 Some(NV_OK)
             }
@@ -3729,6 +3723,22 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback`,
+    /// `nv_rs_modeset_dispatch_irq`), and the registry stores `kind as u32`.
+    #[test]
+    fn disp_irq_event_kind_values_are_pinned_and_decode_back() {
+        for (kind, value) in [
+            (DispIrqEventKind::Hotplug, 1),
+            (DispIrqEventKind::Vblank, 2),
+            (DispIrqEventKind::RgLine, 3),
+        ] {
+            assert_eq!(kind as u32, value);
+            assert_eq!(DispIrqEventKind::from_u32(kind as u32), Some(kind));
+        }
+        assert_eq!(DispIrqEventKind::from_u32(0), None);
+        assert_eq!(DispIrqEventKind::from_u32(4), None);
+    }
 
     #[test]
     fn disp_channel_class_mapping_matches_nv040104rm() {

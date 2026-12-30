@@ -30,6 +30,7 @@
 //!
 //! Storage here is fixed: replies longer than [`ENTRY_BYTES`] and more than [`ENTRIES`]
 //! entries are not stored and keep reaching their handler.
+use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 
 pub const MODE_DISABLED: u32 = 0;
@@ -42,6 +43,8 @@ pub const FLAG_NON_PRIVILEGED: u32 = 0x8;
 pub const FLAG_INTERNAL: u32 = 0x80;
 pub const FLAG_CACHEABLE: u32 = 0x400;
 pub const FLAG_CACHEABLE_BY_INPUT: u32 = 0x2_0000;
+/// `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` (620.85.02 `control.h:320`).
+pub const FLAG_RM_TEST_ONLY_CODE: u32 = 0x10_0000;
 pub const ENTRY_BYTES: usize = 256;
 pub const ENTRIES: usize = 48;
 /// The by-input command with a handler here (closed-only, 332 bytes).
@@ -90,7 +93,7 @@ pub struct ControlCache {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(params, offset)
 }
 
 /// `rmapiControlIsCacheable` for a request from user space.
@@ -99,14 +102,6 @@ pub fn cacheable(method: &ControlMethod, mode: u32) -> bool {
         && method.flags & (FLAG_CACHEABLE | FLAG_CACHEABLE_BY_INPUT) != 0
         && method.access_right == 0
         && method.flags & FLAG_INTERNAL == 0
-}
-
-/// `rmControlValidateClientPrivilegeAccess` `_nv054096rm` for a user caller.
-fn privileged_enough(flags: u32, admin: bool) -> bool {
-    if flags & FLAG_PRIVILEGED != 0 && !admin {
-        return false;
-    }
-    flags & (FLAG_PRIVILEGED | FLAG_NON_PRIVILEGED | FLAG_INTERNAL) != 0
 }
 
 /// The (index, value) pairs of a 0x20808159 block, when its count and indexes are valid.
@@ -149,7 +144,7 @@ impl ControlCache {
     /// Whether a request for `method` under key `instance` could be answered: the entry
     /// exists and the caller may see it. A by-input request still needs its indexes.
     pub fn may_hit(&self, instance: u8, method: &ControlMethod, admin: bool) -> bool {
-        if self.mode != MODE_ENABLED || !privileged_enough(method.flags, admin) {
+        if self.mode != MODE_ENABLED || !method.privilege_allows(PrivLevel::of_user(admin)) {
             return false;
         }
         if method.flags & FLAG_CACHEABLE != 0 {
@@ -173,7 +168,7 @@ impl ControlCache {
     ) -> bool {
         // A prepare-time may_hit is only a hint: recheck permissions and
         // resolve the entry here, but do not scan the reply cache twice.
-        if self.mode != MODE_ENABLED || !privileged_enough(method.flags, admin) {
+        if self.mode != MODE_ENABLED || !method.privilege_allows(PrivLevel::of_user(admin)) {
             return false;
         }
         if method.flags & FLAG_CACHEABLE != 0 {
@@ -184,9 +179,7 @@ impl ControlCache {
             if len == 0 || len > params.len() {
                 return false;
             }
-            for (target, source) in params[..len].iter_mut().zip(&entry.data[..len]) {
-                *target = core::hint::black_box(*source);
-            }
+            crate::le::idx::copy(&mut params[..len], &entry.data[..len]);
             return true;
         }
         if method.id != CMD_BYTE_TABLE {
@@ -204,8 +197,7 @@ impl ControlCache {
         }
         for entry in 0..count {
             let index = word(params, 4 + 8 * entry) as usize;
-            params[8 + 8 * entry..12 + 8 * entry]
-                .copy_from_slice(&table.value[index].to_le_bytes());
+            crate::le::idx::put_u32(params, 8 + 8 * entry, table.value[index]);
         }
         true
     }
@@ -218,7 +210,7 @@ impl ControlCache {
         }
         if method.flags & FLAG_CACHEABLE != 0 {
             if let Some(entry) = self.find(instance, method.id) {
-                return entry.data[..usize::from(entry.len)] == *params;
+                return crate::le::idx::eq(&entry.data[..usize::from(entry.len)], params);
             }
             if params.is_empty() || params.len() > ENTRY_BYTES {
                 return true;
@@ -229,9 +221,7 @@ impl ControlCache {
                 slot.cmd = method.id;
                 slot.flags = method.flags;
                 slot.len = params.len() as u16;
-                for (target, source) in slot.data.iter_mut().zip(params) {
-                    *target = core::hint::black_box(*source);
-                }
+                crate::le::idx::copy(&mut slot.data[..params.len()], params);
             }
             return true;
         }

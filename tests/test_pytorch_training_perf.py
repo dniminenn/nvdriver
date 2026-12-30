@@ -114,6 +114,30 @@ class TorchMath(unittest.TestCase):
                     parameter.copy_(original)
         self.assertEqual(ddp_parameter_digests(model), baseline)
 
+    def test_fp16_overflow_fails_alongside_finite_fp32_output(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import _all_finite
+
+        matrix = torch.full((2, 2), 1000.0)
+        fp32 = matrix @ matrix
+        self.assertTrue(_all_finite(fp32, matrix.half()))
+        self.assertFalse(_all_finite(fp32, fp32.half()))
+
+    def test_ddp_nonfinite_final_bias_fails_even_with_unchanged_first_weight(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import ddp_parameter_digests
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Linear(8, 4))
+        baseline = ddp_parameter_digests(model)
+        self.assertTrue(baseline["ddp_parameters_finite"])
+        with torch.no_grad():
+            for value in (float("nan"), float("inf"), -float("inf")):
+                with self.subTest(value=value):
+                    model[-1].bias[-1] = value
+                    report = ddp_parameter_digests(model)
+                    self.assertFalse(report["ddp_parameters_finite"])
+                    self.assertEqual(report["ddp_weight_digest"], baseline["ddp_weight_digest"])
+
     def test_two_rank_cpu_reduction_count(self):
         import torch.distributed as dist
 
@@ -134,7 +158,7 @@ class TorchMath(unittest.TestCase):
             deadline = time.monotonic() + 45
             outputs = [worker.communicate(timeout=max(0.1, deadline - time.monotonic()))[0]
                        for worker in processes]
-            for worker, output in zip(processes, outputs):
+            for worker, output in zip(processes, outputs, strict=True):
                 self.assertEqual(worker.returncode, 0, output)
             self.assertEqual(json.loads(outputs[0].splitlines()[-1]),
                              {"passed": True, "ranks": 2, "reductions_each": 3, "reductions_update": 1})
@@ -151,10 +175,10 @@ class TorchMath(unittest.TestCase):
         optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
         reference_opt = torch.optim.SGD(reference.parameters(), lr=0.2)
         sum_loss = lambda result, target: torch.nn.functional.mse_loss(result, target, reduction="sum")
-        train_update(model, optimizer, list(zip(x.split((4, 2, 1)), y.split((4, 2, 1)))), sum_loss)
+        train_update(model, optimizer, list(zip(x.split((4, 2, 1)), y.split((4, 2, 1)), strict=True)), sum_loss)
         torch.nn.functional.mse_loss(reference(x), y).backward()
         reference_opt.step()
-        for actual, expected in zip(model.parameters(), reference.parameters()):
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_ignored_labels_use_the_supplied_valid_count(self):
@@ -169,10 +193,10 @@ class TorchMath(unittest.TestCase):
         optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
         reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.2)
         loss_sum = lambda result, labels: torch.nn.functional.cross_entropy(result, labels, reduction="sum")
-        train_update(model, optimizer, list(zip(x.split(2), target.split(2))), loss_sum, loss_normalizer=3)
+        train_update(model, optimizer, list(zip(x.split(2), target.split(2), strict=True)), loss_sum, loss_normalizer=3)
         torch.nn.functional.cross_entropy(reference(x), target).backward()
         reference_optimizer.step()
-        for actual, expected in zip(model.parameters(), reference.parameters()):
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_tensor_digest_without_numpy_matches_raw_tensor_bytes(self):
@@ -210,6 +234,7 @@ class TorchMath(unittest.TestCase):
                                             + [13] * parity.ALL_GATHER_CHUNK_SIZE),
                 "ddp_weight_digest": "fixture",
                 "ddp_parameters_digest": "all-fixture-parameters",
+                "ddp_parameters_finite": True,
             }
             results.get.side_effect = [
                 dict(common, rank=0, reduce_scatter_val=3.0,
@@ -223,7 +248,9 @@ class TorchMath(unittest.TestCase):
             patch.object(parity.torch.backends.cudnn, "version", return_value=None),
             patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
             patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
-            patch.object(parity, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}),
+            patch.object(parity, "run_single_gpu_suite", return_value={
+                "cuda_graph_matches_eager": True, "outputs_finite": True,
+            }),
             patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
             patch.object(parity.mp, "spawn", side_effect=fake_spawn),
             patch.object(parity.dist, "is_available", return_value=True),
@@ -261,8 +288,8 @@ def check_ddp():
             )
             calls = []
 
-            def count_hook(state, bucket):
-                calls.append(bucket.index())
+            def count_hook(state, bucket, _calls=calls):
+                _calls.append(bucket.index())
                 return allreduce_hook(state, bucket)
 
             model.register_comm_hook(dist.group.WORLD, count_hook)
@@ -282,7 +309,7 @@ def check_ddp():
             counts.append(len(calls))
         if counts != [3, 1]:
             raise RuntimeError(f"unexpected DDP reduction counts: {counts}")
-        for actual, reference in zip(*weights):
+        for actual, reference in zip(*weights, strict=True):
             torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
         if rank == 0:
             print(json.dumps({"passed": True, "ranks": dist.get_world_size(), "reductions_each": 3,

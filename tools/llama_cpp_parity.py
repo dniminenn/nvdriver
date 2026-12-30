@@ -15,13 +15,13 @@ import os
 import re
 from pathlib import Path
 import subprocess
-import sys
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILD_BIN = "target/llama.cpp/build/bin"
 
 
-def _pick_path(env_var: str, rel_path: str) -> Path:
+def _pick_path(env_var: str, rel_path: str, *, allow_vm: bool = True) -> Path:
     override = os.environ.get(env_var)
     if override:
         return Path(override).resolve()
@@ -29,13 +29,13 @@ def _pick_path(env_var: str, rel_path: str) -> Path:
     if local.exists():
         return local
     vm_path = Path("/repo") / rel_path
-    if vm_path.exists():
+    if allow_vm and vm_path.exists():
         return vm_path
     return local
 
 
 def resolve_llama_paths() -> tuple[Path, Path, str]:
-    bin_path = _pick_path("LLAMA_COMPLETION", "target/llama.cpp/build/bin/llama-completion")
+    bin_path = _pick_path("LLAMA_COMPLETION", f"{BUILD_BIN}/llama-completion")
     model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
     cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
     ld_parts = [str(bin_path.parent)]
@@ -44,16 +44,40 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     return bin_path, model_path, ":".join(ld_parts)
 
 
+_OFFLOADED = re.compile(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b")
+
+
+def _has_model_buffer(log: str, device_pattern: str) -> bool:
+    sizes = re.findall(rf"\b{device_pattern} model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", log)
+    return any(float(size) > 0 for size in sizes)
+
+
 def _has_model_offload(log: str, device_pattern: str) -> bool:
-    offloaded = re.search(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b", log)
-    model_buffers = re.findall(
-        rf"\b{device_pattern} model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", log
-    )
-    return offloaded is not None and any(float(size) > 0 for size in model_buffers)
+    return _OFFLOADED.search(log) is not None and _has_model_buffer(log, device_pattern)
 
 
 def has_cuda_model_offload(log: str) -> bool:
     return _has_model_offload(log, r"CUDA\d+")
+
+
+def _cuda_diagnostics(log: str) -> list[str]:
+    lines = [
+        ln.strip()
+        for ln in log.splitlines()
+        if re.search(r"\bCUDA\d+\b", ln)
+        or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
+    ]
+    if len(lines) <= 10:
+        return lines
+    # Verbose layer placement can fill the report before the offload evidence.
+    layers = next((ln for ln in lines if _OFFLOADED.search(ln)), None)
+    buffer = next((ln for ln in lines if _has_model_buffer(ln, r"CUDA\d+")), None)
+    evidence = [ln for ln in (layers, buffer) if ln is not None]
+    return list(dict.fromkeys(evidence + lines))[:10]
+
+
+def greedy_output_digest(output: str) -> str:
+    return hashlib.sha256(output.strip().encode("utf-8")).hexdigest()
 
 
 def main() -> int:
@@ -86,24 +110,18 @@ def main() -> int:
         "-no-cnv",
         "--no-display-prompt",
         "--simple-io",
+        # Both backends need loader diagnostics hidden at default verbosity.
+        "--verbose",
     ]
     if vulkan_device is not None:
-        # Some builds hide model allocation logs at their default verbosity.
-        cmd.extend(["--verbose", "--device", vulkan_device])
+        cmd.extend(["--device", vulkan_device])
     try:
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(cmd, check=False, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired as exc:
         print(json.dumps({"passed": False, "error": f"llama-completion timed out after {exc.timeout}s"}))
         return 1
     out_text = proc.stdout.strip()
-    digest = hashlib.sha256(out_text.encode("utf-8")).hexdigest()[:16]
-    # Count CUDA devices / GPU offload indicators reported in stderr
-    cuda_devs = [
-        ln.strip()
-        for ln in proc.stderr.splitlines()
-        if re.search(r"\bCUDA\d+\b", ln)
-        or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
-    ]
+    digest = greedy_output_digest(out_text)[:16]
     if vulkan_device is None:
         offloaded = has_cuda_model_offload(proc.stderr)
     else:
@@ -113,13 +131,13 @@ def main() -> int:
         "passed": passed,
         "rc": proc.returncode,
         "model": model_path.name,
-        "cuda_devices": cuda_devs[:10],
         "output_len": len(out_text),
         "output_digest": digest,
         "output_text": out_text,
     }
-    if vulkan_device is not None:
-        del result["cuda_devices"]
+    if vulkan_device is None:
+        result["cuda_devices"] = _cuda_diagnostics(proc.stderr)
+    else:
         result["vulkan_device"] = vulkan_device
         result["vulkan_log"] = [
             ln.strip() for ln in proc.stderr.splitlines()

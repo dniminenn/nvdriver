@@ -13,8 +13,9 @@ use nv_rs_abi::NvStatus;
 // ---------------------------------------------------------------------------
 // Device (`0x0080xxxx`) control IDs
 // ---------------------------------------------------------------------------
-/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0` (all 0 on GV100).
-pub const CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR: u32 = 0x0080_0106;
+/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0`
+/// ([`dev_bif_get_pcie_power_control_mask`]).
+pub const CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK: u32 = 0x0080_0106;
 /// `_nv022208rm` -> `_nv030737rm` (12 B): `gpu+0x92c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH: u32 = 0x0080_028c;
 /// `_nv022149rm` (32 B): `hdcp+0x2e8 == 0` on GV100 -> `INVALID_DEVICE` (`0x26`).
@@ -24,7 +25,7 @@ pub const CMD_DEV_CIPHER_SESSION_KEY: u32 = 0x0080_1202;
 /// `_nv022152rm` (4 B): reads `hdcp+0x2e8..0x2ec` flags -> writes `0u32`, returns `OK`.
 pub const CMD_DEV_CIPHER_SESSION_KEY_STATUS: u32 = 0x0080_1205;
 /// `_nv022162rm` (12 B): validates `size == 8` else `INVALID_ARGUMENT`, zeroes `[4..12]`,
-/// sets GV100 DMA cap bits `0x19` (`dma+0x12d | +0x12b | +0x12f`) at byte 4, returns `OK`.
+/// sets the chip's DMA cap bits at byte 4 ([`dma_caps`]), returns `OK`.
 pub const CMD_DEV_DMA_GET_CAPS: u32 = 0x0080_180d;
 /// `_nv022156rm` (4 B): if `*param == 0` sets `device+0x1b8 |= 1` and returns `OK`, else `NOT_SUPPORTED`.
 pub const CMD_DEV_DMA_SET_DEFAULT_VASPACE: u32 = 0x0080_1810;
@@ -67,13 +68,32 @@ pub const CMD_CIPHER_SESSION_KEY: u32 = 0x2080_0902;
 pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 
 // INTERNAL (`0x20800axx`)
-/// `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO, `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object it tail-calls the display's static-info HAL (`disp+0x16a8`).
+///
+/// This and the other display INTERNAL controls here (0x20800a4b, 0x20800af0) carry ROUTE_TO_PHYSICAL | INTERNAL
+/// (0xc0): stock refuses them to every caller outside RM (`serverControl_ValidateCookie`, `_nv056312rm` +0x65:
+/// NOT_SUPPORTED), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-245).
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
-/// `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 -> `INVALID_STATE` (`0x40`).
+/// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK, `_nv058104rm` (0 B).
+///
+/// The whole handler: `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's
+/// Virtual P-state container (`perf+0x1ff8`) or Pmgr's child object (`pmgr+0x2d8`); `NOT_SUPPORTED` when the container
+/// is empty (byte 0 clear or u16 `+0x1a == 0xffff`); else `OK`. Stock builds both objects on every pre-GSP chip, so a
+/// working GPU answers `OK` or `NOT_SUPPORTED`: `GpuFacts::vbios_has_vpstates` decides on Pascal and GV100, and this
+/// module's `INVALID_STATE` is left for a GPU without that fact (stock divergence SD-246).
+///
+/// Its flags are ROUTE_TO_PHYSICAL | INTERNAL (0xc0): stock refuses it to every caller outside RM
+/// (`serverControl_ValidateCookie`, `_nv056312rm` +0x65: `NOT_SUPPORTED`; its one caller is RM's own platform
+/// request handler), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here.
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
-/// `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the GPU HAL's (`gpu+0x6e0`: display register `0x610018`,
+/// 0xffffffff if the display is fused off, 0 on GM108) and `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0A4B: u32 = 0x2080_0a4b;
 /// `_nv058146rm` (6 B): exact u16 ID lookup table -> writes `0x0301` or `0x0201` at `[4..6]`, returns `OK`.
 pub const CMD_INTERNAL_LOOKUP_DEVID_0A55: u32 = 0x2080_0a55;
@@ -99,7 +119,9 @@ pub const CMD_INTERNAL_GSP_GET_LOG_0ADA: u32 = 0x2080_0ada;
 pub const CMD_INTERNAL_NOOP_0AE4: u32 = 0x2080_0ae4;
 /// `_nv058024rm` (8 B): unconditionally returns `OK`.
 pub const CMD_INTERNAL_NOOP_0AE9: u32 = 0x2080_0ae9;
-/// `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on
+/// headless GV100 -> `NOT_SUPPORTED`; with a display object it runs the display's ACPI pass (`_nv024892rm`), drops its
+/// status and returns `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0AF0: u32 = 0x2080_0af0;
 /// `_nv058056rm` (96 B): unconditionally returns `NOT_SUPPORTED`.
 pub const CMD_INTERNAL_UNSUP_0AFA: u32 = 0x2080_0afa;
@@ -192,7 +214,9 @@ pub const CMD_VGPU_SET_FLAG_400B: u32 = 0x2080_400b;
 // THERM (`0x208085xx`) & BIOS (`0x208088xx`)
 /// `_nv058645rm` (4 B): writes `0u32`, returns `OK`.
 pub const CMD_THERM_GET_ZERO_8524: u32 = 0x2080_8524;
-/// `_nv057392rm` (624 B): copies 624 bytes from `vbios+0xfdc` (zero on GV100), returns `OK`.
+/// `_nv057392rm` (624 B, flags 0x48: ROUTE_TO_PHYSICAL): copies the VBIOS load record at
+/// `OBJVBIOS+0xfdc` and returns `OK`, or `NOT_SUPPORTED` without an OBJVBIOS
+/// (`rom_acquire::LoadRecord`). GSP-RM answers it on a GSP GPU.
 pub const CMD_BIOS_GET_TABLE_880A: u32 = 0x2080_880a;
 /// `_nv057405rm` (49 B): `vbios+0x12ce == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
@@ -202,7 +226,7 @@ pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
 pub const CMD_PERF_GET_MON_A029: u32 = 0x2080_a029;
 /// `_nv058383rm` -> `_nv050422rm` (2 B): GV100 perf caps (`0x02` when `flag==0`, `b & 0xfa` when `flag!=0`).
 pub const CMD_PERF_GET_CAPS_A02E: u32 = 0x2080_a02e;
-/// `_nv058407rm` (20 B): copies 20 bytes from `perf+0x88198..+0x881ab` (zero on GV100), returns `OK`.
+/// `_nv058407rm` (20 B): copies the PERF TEST SPEC record (`perf+0x88198`) to bytes 0-5 and 8-19.
 pub const CMD_PERF_GET_INFO_A034: u32 = 0x2080_a034;
 /// `_nv058508rm` (56 B): `perf+0x8da2c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_PERF_GET_INFO_A06D: u32 = 0x2080_a06d;
@@ -214,7 +238,7 @@ pub const CMD_PERF_GENERIC_A0B2: u32 = 0x2080_a0b2;
 pub const CMD_PERF_SET_LIMIT_E0D0: u32 = 0x2080_e0d0;
 /// `_nv058567rm` (28 B): if `params[0..4] >= 6` sets `params[4..8] = 1` and returns `OK`.
 pub const CMD_PMGR_QUERY_A635: u32 = 0x2080_a635;
-/// `_nv058610rm` (8 B): writes `u64::from(*(u32*)(gpu+0x6b40))` (`0u64` on GV100), returns `OK`.
+/// `_nv058610rm` (8 B): writes `u64::from(*(u32*)(gpu+0x6b40))`, returns `OK` ([`lpwr_get_feature_a709`]).
 pub const CMD_LPWR_GET_FEATURE_A709: u32 = 0x2080_a709;
 /// `_nv057751rm` (32 B): 4 `(idx, val)` pairs; if any `idx > 3` returns `INVALID_ARGUMENT`, else writes `0` to `val`.
 pub const CMD_LPWR_GET_COUNTERS_A70C: u32 = 0x2080_a70c;
@@ -238,9 +262,10 @@ pub const CMD_MISC_GET_STATS_E805: u32 = 0x2080_e805;
 // Individual `#[inline(never)]` handlers
 // ---------------------------------------------------------------------------
 
-/// `0x0080180d` (`_nv022162rm`): validates `*param == 8`, zeroes `[4..12]`, sets GV100 DMA cap bits `0x19`.
+/// `0x0080180d` (`_nv022162rm`): validates `*param == 8`, zeroes `[4..12]`, then stores
+/// `caps` ([`dma_caps`] of the GPU's chip index) in byte 4.
 #[inline(never)]
-pub fn dev_dma_get_caps(params: &mut [u8]) -> NvStatus {
+pub fn dev_dma_get_caps(params: &mut [u8], caps: u8) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -248,10 +273,52 @@ pub fn dev_dma_get_caps(params: &mut [u8]) -> NvStatus {
         return status::INVALID_ARGUMENT;
     }
     zero_slice(&mut params[4..12]);
-    // GV100 OBJDMA flags: +0x12d=1 (0x01), +0x12a=0 (0x04), +0x12b=1 (0x08), +0x12f=1 (0x10).
-    params[4] = 0x19;
+    params[4] = caps;
     status::OK
 }
+
+/// Byte 0 of the `0x0080180d` caps table for a chip index, as 580.178.04 builds it.
+///
+/// The OBJDMA property initializer `_nv005860rm` sets four flags from the chip index
+/// (`group = index >> 5`, `bit = index & 0x1f`), and `_nv022162rm` turns each set flag into one
+/// cap bit (`reports/dma-caps-rea/`):
+///
+/// | Flag | Cap bit | Group 0 | Groups 1, 2 | Group 3+ |
+/// |---|---|---|---|---|
+/// | +0x12d | `0x01` `32BIT_POINTER_ENFORCED` | mask `0xff000000` | same as +0x12b | 0 |
+/// | +0x12a | `0x04` `SHADER_ACCESS_SUPPORTED` | mask `0x1f000000` | 0 | 0 |
+/// | +0x12b | `0x08` `SPARSE_VIRTUAL_SUPPORTED` | mask `0xfc000000` | `0xf9f8ffef`, `0xfe6` | 0 |
+/// | +0x12f | `0x10` `MULTIPLE_VA_SPACES_SUPPORTED` | 1 | 1 | 1 |
+///
+/// GM107/GM108 (`0x18`, `0x19`) give `0x15`, GM200/GM204/GM206 (`0x1a..=0x1c`) `0x1d`,
+/// GP100..GP108 and GV100 (`0x1d..=0x23`) `0x19`. A flag the initializer leaves alone stays 0
+/// from the zeroed object. The registry key `RMMmuMemoryMap` (`_nv026097rm`) can later rewrite
+/// +0x12d; it is not modelled.
+pub const fn dma_caps(chip_index: u32) -> u8 {
+    let bit = chip_index & 0x1f;
+    let (pointer_32bit, shader_access, sparse) = match chip_index >> 5 {
+        0 => (
+            (0xff00_0000u32 >> bit) & 1,
+            (0x1f00_0000u32 >> bit) & 1,
+            (0xfc00_0000u32 >> bit) & 1,
+        ),
+        1 => {
+            let sparse = (0xf9f8_ffefu32 >> bit) & 1;
+            (sparse, 0, sparse)
+        }
+        2 => {
+            let sparse = (0x0fe6u32 >> bit) & 1;
+            (sparse, 0, sparse)
+        }
+        _ => (0, 0, 0),
+    };
+    (pointer_32bit as u8) | ((shader_access as u8) << 2) | ((sparse as u8) << 3) | 0x10
+}
+
+/// Chip index the `0x0080180d` reply is built for when the GPU's own index is not resolved (no
+/// GPU facts, or a chip outside the Maxwell/Pascal profiles): GV100, `0x23`. This keeps the reply
+/// those GPUs had before the reply became per chip (`0x19`).
+pub const DMA_CAPS_DEFAULT_CHIP_INDEX: u32 = 0x23;
 
 /// `0x00801810` (`_nv022156rm`): returns `OK` when `*param == 0`, else `NOT_SUPPORTED`.
 #[inline(never)]
@@ -264,6 +331,26 @@ pub fn dev_dma_set_default_vaspace(params: &[u8]) -> NvStatus {
     } else {
         status::NOT_SUPPORTED
     }
+}
+
+/// `pciePowerControlMask` bit 31, `NOT_IN_REGISTRY` (public `nvrm_registry.h`).
+pub const PCIE_POWER_CONTROL_NOT_IN_REGISTRY: u32 = 0x8000_0000;
+
+/// `0x00800106` (`_nv022143rm`): `pciePowerControlMask`, `...IdentifiedKeyOrder` and
+/// `...IdentifiedKeyLocation` from OBJBIF+0xbc8/+0xbcc/+0xbd0, returns `OK`.
+///
+/// OBJBIF StateInitLocked (`_nv017792rm`) sets bit 31 of +0xbc8 on every chip, then looks up the
+/// `PCIEPowerControl` key (three names, four sources) and the SBIOS key `RMSbiosEnableASPMDT`. A
+/// found key replaces +0xbc8 with its value and stores the name and source codes in +0xbcc and
+/// +0xbd0; with nothing found the fields stay `[0x8000_0000, 0, 0]` (`reports/pcie-power-control-rea/`).
+/// nvdriver does not read these keys, so it answers the nothing-found reply.
+#[inline(never)]
+pub fn dev_bif_get_pcie_power_control_mask(params: &mut [u8]) -> NvStatus {
+    let st = zero_and_return(params, 12, status::OK);
+    if st == status::OK {
+        put_u32(params, 0, PCIE_POWER_CONTROL_NOT_IN_REGISTRY);
+    }
+    st
 }
 
 /// `0x20800a55` (`_nv058146rm`): exact 44-entry (`0x0301`) + 8-entry (`0x0201`) u16 ID lookup.
@@ -386,31 +473,165 @@ pub fn misc_get_stats_e805(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20800a80` (`_nv058100rm`): writes 10 zero bytes (`params[0..10] = 0`), returns `OK`.
+/// `0x20800a80` (`_nv058100rm`): writes `perf+0x8f1f0` (8 bytes = 0), `perf+0x355`
+/// (byte 8 = 0), and `perf+0x353` (byte 9 = `sli_gpu_boost_sync`), leaving bytes
+/// 10..16 untouched, and returns `OK`.
 #[inline(never)]
-pub fn internal_perf_get_8f1f0(params: &mut [u8]) -> NvStatus {
+pub fn internal_perf_get_8f1f0(params: &mut [u8], sli_gpu_boost_sync: u8) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[0..10]);
+    zero_slice(&mut params[0..9]);
+    params[9] = sli_gpu_boost_sync;
     status::OK
 }
 
-/// `0x2080a034` (`_nv058407rm`): clears `[0..6]` and `[8..20]` (preserving 2-byte struct padding
-/// at `[6..8]`), returns `OK`.
+/// Default `perf+0x353` (`SLI_GPU_BOOST_SYNC`) as stock 580.178.04's property initializer
+/// `_nv005850rm` sets it for discrete Maxwell, Pascal, and Volta GPUs (before any
+/// `RmSliGpuBoostSyncOverride` registry override):
+/// - Group 0 (`0xff000000`, indices 24..=31): GM107/GM108, GM200/GM204/GM206, GP100/GP102/GP104 -> 1
+/// - Group 1 (index 35 explicit + `0xf9f8ffef`): GP106/GP107/GP108, GV100 -> 1
+/// - Tegra (`0x120:0xb`, `0x130:0xb`, `0x140:0xb`), GSP-RM chips, or unknown facts -> 0.
+pub const fn perf_sli_gpu_boost_sync_default(architecture: u32, implementation: u32) -> u8 {
+    match (architecture, implementation) {
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 1,
+        _ => 0,
+    }
+}
+
+/// `0x2080a034` (`_nv058407rm`): fills bytes 0-5 and 8-19 from the VBIOS PERF TEST SPEC
+/// record and leaves the 2-byte padding at 6-7 untouched, as stock does; returns `OK`.
+/// Without a record (no table, a malformed one, or no GPU facts) the fields are 0.
+/// Stock reply verified on hardware by SAFry76 (#1382): Quadro K1200 populated, Tesla M10 zero.
 #[inline(never)]
-pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
+pub fn perf_get_info_a034(
+    params: &mut [u8],
+    spec: Option<&crate::rmapi::nvml_ctrl::PerfTestSpec>,
+) -> NvStatus {
     if params.len() < 20 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[0..6]);
-    zero_slice(&mut params[8..20]);
+    match spec {
+        Some(spec) => {
+            crate::le::idx::copy(&mut params[0..6], &spec.reply[0..6]);
+            crate::le::idx::copy(&mut params[8..20], &spec.reply[8..20]);
+        }
+        None => {
+            zero_slice(&mut params[0..6]);
+            zero_slice(&mut params[8..20]);
+        }
+    }
     status::OK
+}
+
+/// `0x0080028c` (`_nv022208rm` -> `_nv030737rm`, `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`,
+/// 12 bytes = `defaultSetting`, `currentSetting`, `pendingSetting`):
+/// - `_nv005825rm` sets `gpu+0x92c = 1` for discrete Maxwell (`0x1f000000`: GM107/GM108,
+///   GM200/GM204/GM206) and `0` for all other chips.
+/// - `_nv040636rm` keeps `gpu+0x92c = 1` iff `max(ceil_mib(fb_bytes), 128) * 1024 > 0x3e87f`
+///   (i.e. `ceil_mib(fb_bytes) >= 251`, > 250 MiB).
+/// - When enabled with default `gpu+0x965 == 0` and no `RMOptimizeComputeOrSparseTex` override,
+///   `_nv030737rm` writes `[1, 1, 1]` (`COMPUTE`) and returns `OK`; otherwise returns
+///   `NOT_SUPPORTED` (`0x56`) without modifying `params`.
+#[inline(never)]
+pub fn dev_gpu_get_sparse_texture_compute_mode(
+    params: &mut [u8],
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !sparse_texture_compute_default(architecture, implementation, fb_size_bytes) {
+        return status::NOT_SUPPORTED;
+    }
+    put_u32(params, 0, 1);
+    put_u32(params, 4, 1);
+    put_u32(params, 8, 1);
+    status::OK
+}
+
+/// Whether stock's default sparse-texture/compute mode is enabled for this Maxwell GPU.
+/// `_nv005825rm` establishes the Maxwell chip property and `_nv040636rm` applies the
+/// framebuffer threshold (more than 250 MiB). The page-size control reuses this predicate only
+/// for GM107/GM108: it stands in for stock KernelGmmu `+0x498`, which `_nv040636rm` sets from the
+/// same threshold when `+0x4e8` is clear. GM200/GM204/GM206 do not use this predicate.
+pub fn sparse_texture_compute_default(
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> bool {
+    let is_maxwell = matches!(
+        (architecture, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
+    );
+    let rounded_fb_mib = fb_size_bytes.saturating_add(0xfffff) >> 20;
+    let fb_mib = if rounded_fb_mib < 0x80 {
+        0x80
+    } else {
+        rounded_fb_mib
+    };
+    is_maxwell && fb_mib.saturating_mul(0x400) > 0x3e87f
+}
+
+/// `0x2080a709` (`_nv058610rm`): `u64::from(*(u32*)(gpu+0x6b40))`, then `OK`.
+///
+/// GPU+`0x6b40` is set once, by GPU HAL slot `0x688`, which the slot `0xb0` routine
+/// `_nv031221rm` calls first. The HAL binder `_nv005982rm` installs `_nv030840rm`
+/// (`movl $0x7a1200`, 8,000,000) for chip indices `0x18..=0x1c` (Maxwell) and `_nv030841rm`
+/// (`movl $0x1312d00`, 20,000,000) for `0x1d..=0x23` (Pascal and GV100), with nothing else
+/// writing the field (`reports/lpwr-a709-rea/`). `value` is that word for the GPU, or 0 where it is
+/// not established (no GPU facts, or a GSP-RM chip), which was the reply before.
+#[inline(never)]
+pub fn lpwr_get_feature_a709(params: &mut [u8], value: u32) -> NvStatus {
+    let st = zero_and_return(params, 8, status::OK);
+    if st == status::OK {
+        put_u64(params, 0, u64::from(value));
+    }
+    st
+}
+
+/// GPU+`0x6b40` as stock 580.178.04 sets it, by `PMC_BOOT_0` architecture and implementation
+/// (`GpuFacts::arch`), for the discrete chips whose HAL index was resolved: 8,000,000 for
+/// GM107/GM108 (`0x110`: 7, 8) and GM200/GM204/GM206 (`0x120`: 0, 4, 6); 20,000,000 for
+/// GP100..GP108 (`0x130`: 0, 2, 4, 6, 7, 8) and GV100 (`0x140`: 0). 0 for anything else,
+/// Tegra parts and GSP-RM chips included, where it is not derived.
+pub const fn lpwr_a709_value(architecture: u32, implementation: u32) -> u32 {
+    match (architecture, implementation) {
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) => 8_000_000,
+        (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 20_000_000,
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Unified `#[inline(never)]` dispatcher
 // ---------------------------------------------------------------------------
+
+/// `_nv058697rm` (`0x20802605`, 20 bytes). Stock answers `NOT_SUPPORTED` when OBJVOLT `+0x152`
+/// is set, which `_nv060808rm` does once it has built the VOLT 3.x rail, device and policy
+/// groups (`volt3x_built`, from [`super::nvml_ctrl::read_prom_vbios_volt3x_built`]). Otherwise
+/// stock copies the legacy speedo and voltage-map block (`legacy_block`, from
+/// [`super::nvml_ctrl::read_prom_volt_legacy_block`]). Without one the reply is 20 zero bytes.
+pub fn volt_get_rail_info_2605(
+    params: &mut [u8],
+    volt3x_built: Option<bool>,
+    legacy_block: Option<&[u8; 20]>,
+) -> NvStatus {
+    const PARAMS_BYTES: usize = 20;
+    if params.len() < PARAMS_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if volt3x_built == Some(true) {
+        return status::NOT_SUPPORTED;
+    }
+    let st = zero_and_return(params, PARAMS_BYTES, status::OK);
+    if let Some(block) = legacy_block {
+        crate::le::idx::copy(&mut params[..PARAMS_BYTES], block);
+    }
+    st
+}
 
 /// Dispatch an extended REA-verified RM control. Returns `Some(status)` if handled here,
 /// or `None` if the command is not in this module.
@@ -418,11 +639,11 @@ pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         // ---- Device (`0x0080xxxx`) ----
-        CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR => zero_and_return(params, 12, status::OK),
+        CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK => dev_bif_get_pcie_power_control_mask(params),
         CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => status::NOT_SUPPORTED,
         CMD_DEV_CIPHER_AES_ENCRYPT | CMD_DEV_CIPHER_SESSION_KEY => status::INVALID_DEVICE,
         CMD_DEV_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
-        CMD_DEV_DMA_GET_CAPS => dev_dma_get_caps(params),
+        CMD_DEV_DMA_GET_CAPS => dev_dma_get_caps(params, dma_caps(DMA_CAPS_DEFAULT_CHIP_INDEX)),
         CMD_DEV_DMA_SET_DEFAULT_VASPACE => dev_dma_set_default_vaspace(params),
 
         // ---- Subdevice: GPU (`0x208001xx`) ----
@@ -445,12 +666,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
 
         // ---- Subdevice: INTERNAL (`0x20800axx`) ----
+        // The display ones answer as a GPU without a display object (stock divergence SD-245).
         CMD_INTERNAL_DISP_0A01
         | CMD_INTERNAL_DISP_0A4B
         | CMD_INTERNAL_2360_0A57
         | CMD_INTERNAL_DISP_0AF0
         | CMD_INTERNAL_UNSUP_0AFA => status::NOT_SUPPORTED,
         CMD_INTERNAL_NVLINK_GET_306D0 => zero_and_return(params, 1, status::OK),
+        // 0x20800a45: `GpuFacts::vbios_has_vpstates` is not known for this GPU (stock divergence SD-246).
         CMD_INTERNAL_PERF_CHECK_1FF8 | CMD_INTERNAL_GSP_GET_LOG_0ADA => status::INVALID_STATE,
         CMD_INTERNAL_LOOKUP_DEVID_0A55 => internal_lookup_devid_0a55(params),
         CMD_INTERNAL_ZERO_UNSUP_0A5C => zero_and_return(params, 2112, status::NOT_SUPPORTED),
@@ -459,7 +682,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_INTERNAL_PERF_CLEAR_8AA2C
         | CMD_INTERNAL_NOOP_0AE4
         | CMD_INTERNAL_NOOP_0AE9 => status::OK,
-        CMD_INTERNAL_PERF_GET_8F1F0 => internal_perf_get_8f1f0(params),
+        CMD_INTERNAL_PERF_GET_8F1F0 => internal_perf_get_8f1f0(params, 0),
         CMD_INTERNAL_NVLINK_GET_830 => status::INVALID_ARGUMENT,
         CMD_INTERNAL_BIF_GET_95C => zero_and_return(params, 2, status::OK),
 
@@ -476,7 +699,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_BUS_GET_PEX_UTIL_LIST_1821 => zero_and_return(params, 1, status::OK),
 
         // ---- Subdevice: VOLT (`0x208026xx`) & LPWR (`0x208028xx`) ----
-        CMD_VOLT_GET_RAIL_INFO_2605 => zero_and_return(params, 20, status::OK),
+        CMD_VOLT_GET_RAIL_INFO_2605 => volt_get_rail_info_2605(params, None, None),
         CMD_VOLT_GET_DEVICE_INFO_2620 => zero_and_return(params, 56, status::OK),
         CMD_LPWR_GET_STATE_2806 => zero_and_return(params, 4, status::OK),
 
@@ -531,19 +754,20 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
 
         // ---- Subdevice: THERM (`0x208085xx`) & BIOS (`0x208088xx`) ----
         CMD_THERM_GET_ZERO_8524 => zero_and_return(params, 4, status::OK),
+        // No load record kept for this GPU (`GpuFacts::vbios_load_record`): stock divergence SD-167.
         CMD_BIOS_GET_TABLE_880A => zero_and_return(params, 624, status::OK),
         CMD_BIOS_GET_BOARD_880F => status::NOT_SUPPORTED,
 
         // ---- Subdevice: PERF (`0x2080a0xx` / `0x2080e0xx`), PMGR (`0x2080a6xx`), LPWR (`0x2080a7xx`) ----
         CMD_PERF_GET_MON_A029 => zero_and_return(params, 1, status::OK),
         CMD_PERF_GET_CAPS_A02E => perf_get_caps_a02e(params),
-        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params),
+        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params, None),
         CMD_PERF_GET_INFO_A06D => status::NOT_SUPPORTED,
         CMD_PERF_GET_LIMITS_A088 => zero_and_return(params, 12, status::OK),
         CMD_PERF_GENERIC_A0B2 => status::UNKNOWN_ESCAPE,
         CMD_PERF_SET_LIMIT_E0D0 => perf_set_limit_e0d0(params),
         CMD_PMGR_QUERY_A635 => pmgr_query_a635(params),
-        CMD_LPWR_GET_FEATURE_A709 => zero_and_return(params, 8, status::OK),
+        CMD_LPWR_GET_FEATURE_A709 => lpwr_get_feature_a709(params, 0),
         CMD_LPWR_GET_COUNTERS_A70C => lpwr_get_counters_a70c(params),
 
         // ---- Subdevice: MISC (`0x2080c6xx`, `0x2080c7xx`, `0x2080e6xx`, `0x2080e8xx`) ----

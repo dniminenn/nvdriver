@@ -56,6 +56,7 @@ use nv_rs_core::{
     },
 };
 
+// SAFETY: The declarations match the PCI, runtime and hwmon C adapters.
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -66,6 +67,10 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hwmon_publish_gv100_thermal_limits(
+        pci: *mut c_void, max_mc: i32, crit_mc: i32, thermal1_sets_max: bool,
+    );
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
@@ -189,16 +194,19 @@ impl Bar1Io<'_, '_> {
         self.registers.pci_token()
     }
     fn note(&self, code: u32, value: u32) {
+        // SAFETY: `self.pci()` comes from the live locked register lease; remaining args are scalars.
         unsafe { nv_rs_bringup_note(self.pci(), code, value) };
     }
     fn bar1_read(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let mut value = 0;
+        // SAFETY: `self.pci()` is the live locked PCI adapter token and `&mut value` is a valid out-pointer.
         match unsafe { nv_rs_pci_bar1_read32(self.pci(), u64::from(offset), &mut value) } {
             0 => Ok(value),
             _ => Err(NvStatus(0xffff)),
         }
     }
     fn bar1_write(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // SAFETY: `self.pci()` is the live locked PCI adapter token; C checks the mapped BAR1 bounds.
         match unsafe { nv_rs_pci_bar1_write32(self.pci(), u64::from(offset), value) } {
             0 => Ok(()),
             _ => Err(NvStatus(0xffff)),
@@ -262,6 +270,10 @@ impl bar2_setup::Io for Bar1Io<'_, '_> {
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
+fn splat_u32(value: u8) -> u32 {
+    u32::from(value) * 0x0101_0101
+}
+
 impl bar1_setup::Io for Bar1Io<'_, '_> {
     /// The original copies bytes; the same bytes go out as 32-bit stores.
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
@@ -273,7 +285,7 @@ impl bar1_setup::Io for Bar1Io<'_, '_> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for (index, word) in bytes.chunks_exact(4).enumerate() {
-            let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let value = nv_rs_core::le::idx::u32(word, 0);
             bar2_setup::Io::bar2_write32(self, offset + 4 * index as u32, value)?;
         }
         Ok(())
@@ -285,7 +297,7 @@ impl bar1_setup::Io for Bar1Io<'_, '_> {
         if offset.checked_add(bytes).is_none() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let word = u32::from_le_bytes([value; 4]);
+        let word = splat_u32(value);
         let mut done = 0;
         while done < bytes {
             bar2_setup::Io::bar2_write32(self, offset + done, word)?;
@@ -369,6 +381,7 @@ fn pool(computed: &placement::Placement) -> Option<[u64; POOL]> {
 }
 
 pub(crate) fn not_run(pci: *mut c_void) {
+    // SAFETY: `pci` is the caller's live PCI adapter token; remaining args are plain scalars.
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, STAGE_NOT_RUN) };
 }
 
@@ -413,8 +426,10 @@ pub(crate) fn run(
     default_us: u32,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
+    // SAFETY: `pci` is the live PCI adapter token held by `guard`; remaining args are scalars.
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let mut aperture = 0u64;
+    // SAFETY: `pci` is the live PCI adapter token and `&mut aperture` is a valid stack out-pointer.
     let sized = unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) };
     let pages = pool(computed);
     note(NOTE_APERTURE, (aperture >> 20) as u32);
@@ -449,10 +464,8 @@ pub(crate) fn run(
         note(NOTE_RESULT, RESULT_INPUTS);
         return Err(-12);
     };
-    // Every field of `Space` is an integer, a bool or an array of them and
-    // the all-zero pattern is `Space::new` of zeroed inputs (core
-    // `mmu::bar1_setup`, note above its structs); the storage is zeroed,
-    // aligned, large enough, owned by this function and outlives `space`.
+    // SAFETY: Every field of `Space` is an integer, a bool, or an array of them and the all-zero
+    // pattern is valid; `storage` is zeroed, aligned, large enough, exclusively owned, and outlives `space`.
     let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     // No registry override is read (the original's RMBar1ApertureSizeMB),
     // and the GV100 KernelBif properties +331 and +332 are 0, +350 is not
@@ -472,6 +485,7 @@ pub(crate) fn run(
     // PCI bus mastering to complete on hardware. Program our own 32-bit DMA
     // flush page before enabling bus mastering, and restore both before
     // releasing the page.
+    // SAFETY: `pci` is the live owned PCI adapter token held by `guard`.
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
         note(NOTE_STAGE, STAGE_INPUTS | 1);
         note(NOTE_RESULT, RESULT_INPUTS);
@@ -525,6 +539,7 @@ pub(crate) fn run(
             return Err(-5);
         }
     };
+    // SAFETY: `pci` is the live owned PCI adapter token held by `guard`.
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
         let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
         let _ = dma.unmap(&flush_backing, &flush_mapping);
@@ -607,11 +622,14 @@ pub(crate) fn run(
                 Ok(offset)
             })
             .and_then(|offset| {
+                // SAFETY: `pci` is the live owned PCI adapter token held by `guard`; `va` and `PAGE`
+                // are the freshly mapped BAR1 proof window.
                 match unsafe { nv_rs_pci_bar1_map(pci, va, PAGE) } {
                     0 => {}
                     _ => return Err(NvStatus(0xffff)),
                 }
                 let outcome = proof(&mut io, data_page, offset);
+                // SAFETY: Matches the successful `nv_rs_pci_bar1_map` above on the same live `pci`.
                 unsafe { nv_rs_pci_bar1_unmap(pci) };
                 outcome
             });
@@ -689,6 +707,7 @@ pub(crate) fn run(
         result = RESULT_TEARDOWN;
     }
     let mastering_quiesced = if !master_was_on {
+        // SAFETY: `pci` is the live owned PCI adapter token held by `guard`.
         let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
         rc == 0
     } else {
@@ -728,6 +747,16 @@ pub(crate) struct RuntimeRetirement {
     pub(crate) startup: Result<(), i32>,
     pub(crate) error: i32,
     pub(crate) slot: usize,
+    pub(crate) engine_retired: bool,
+}
+
+impl RuntimeRetirement {
+    /// Returns `true` when RMAPI refused engine retirement (for example IRQ
+    /// quiescence failed), so hardware resources (FIFO, Graphics/Falcons,
+    /// BAR2) must remain active until deferred retirement confirms teardown.
+    pub(crate) const fn retains_hardware(self) -> bool {
+        !self.engine_retired
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -736,10 +765,13 @@ struct RuntimeHoldState {
     plan: bar2_setup::Plan,
     pages: [u64; BAR2_SLOTS as usize],
     bar2_disable_pending: bool,
+    deferred_fifo_unload: Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: Option<bool>,
     pool: Bar1LevelPool,
     mapped_va: Option<u64>,
     saved_pramin_window: Option<u32>,
     default_us: u32,
+    space_torndown: bool,
     flush: Option<RuntimeFlush>,
 }
 
@@ -753,8 +785,12 @@ impl DeferredRuntimeHold {
         let storage = Storage::zeroed(size_of::<RuntimeHoldState>())
             .filter(|storage| storage.aligned_for::<RuntimeHoldState>())?;
         let state = storage.pointer.cast::<RuntimeHoldState>().as_ptr();
+        // SAFETY: `storage` is exclusively owned, zeroed, and verified sized and
+        // aligned for `RuntimeHoldState`; each field is initialized in place below.
         unsafe {
             addr_of_mut!((*state).plan).write(*plan);
+            addr_of_mut!((*state).deferred_fifo_unload).write(None);
+            addr_of_mut!((*state).deferred_post_unload_skip_reset).write(None);
             addr_of_mut!((*state).mapped_va).write(None);
             addr_of_mut!((*state).saved_pramin_window).write(None);
             addr_of_mut!((*state).default_us).write(default_us);
@@ -764,6 +800,8 @@ impl DeferredRuntimeHold {
     }
 
     fn state(&mut self) -> &mut RuntimeHoldState {
+        // SAFETY: `self.0` was initialized with a valid aligned `RuntimeHoldState` by `DeferredRuntimeHold::new`
+        // and `&mut self` guarantees exclusive access.
         unsafe { self.0.pointer.cast::<RuntimeHoldState>().as_mut() }
     }
 
@@ -795,20 +833,28 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
-        if state.bar2_disable_pending {
-            bar2_setup::unbind_checked(&mut io).map_err(|_| -5)?;
-            state.bar2_disable_pending = false;
-        }
-        state.space.release_failed_init_levels_after_bar2_retirement(&mut io).map_err(|_| -5)?;
         if !state.space.is_bound() && !state.space.needs_destroy() {
-            return retire_engine().then_some(()).ok_or(-16);
+            return retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
+                &mut state.bar2_disable_pending,
+                &mut state.space,
+                &mut io,
+                retire_engine,
+            );
         }
         let flush = state.flush.insert(RuntimeFlush::new(pci)?);
         let result = flush.program(pci).and_then(|()| {
             io.restore_window().map_err(|_| -5)?;
-            if !retire_engine() {
-                return Err(-16);
-            }
+            retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
+                &mut state.bar2_disable_pending,
+                &mut state.space,
+                &mut io,
+                retire_engine,
+            )?;
+            state.space_torndown = true;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
         });
@@ -818,6 +864,24 @@ impl DeferredRuntimeHold {
 
     pub(crate) fn confirm_bar2_disabled(&mut self) {
         self.state().bar2_disable_pending = false;
+    }
+
+    pub(crate) fn translations_torndown(&self) -> bool {
+        // SAFETY: `self.0` was initialized with a valid aligned `RuntimeHoldState` by
+        // `DeferredRuntimeHold::new` and `&self` guarantees valid shared access.
+        let state = unsafe { self.0.pointer.cast::<RuntimeHoldState>().as_ref() };
+        state.space_torndown
+    }
+
+    pub(crate) fn set_deferred_fifo_unload(
+        &mut self,
+        unload: crate::fifo_bringup::DeferredFifoUnload,
+    ) {
+        self.state().deferred_fifo_unload = Some(unload);
+    }
+
+    pub(crate) fn set_deferred_post_unload(&mut self, skip_reset: bool) {
+        self.state().deferred_post_unload_skip_reset = Some(skip_reset);
     }
 
     #[cfg(test)]
@@ -846,7 +910,8 @@ impl DeferredRuntimeHold {
 
     pub(crate) fn retire_removed(&mut self) {
         if let Some(flush) = self.state().flush.as_mut() {
-            // The PCI owner has drained DMA and retains the device until this context closes.
+            // SAFETY: The PCI owner has drained DMA and retains the device until this context
+            // closes, and `&mut self` grants exclusive access to `flush.dma`.
             let _ = unsafe { flush.dma.force_close() };
         }
     }
@@ -866,6 +931,8 @@ impl RuntimeHoldState {
 #[cfg(not(nv_rs_edu_guest))]
 impl Drop for DeferredRuntimeHold {
     fn drop(&mut self) {
+        // SAFETY: `self.0.pointer` was initialized with a valid aligned `RuntimeHoldState` by
+        // `DeferredRuntimeHold::new`, and `Drop::drop` runs once before `self.0` releases the storage.
         unsafe { core::ptr::drop_in_place(self.0.pointer.cast::<RuntimeHoldState>().as_ptr()) };
     }
 }
@@ -890,6 +957,8 @@ impl RuntimeFlush {
         if command == u32::MAX {
             return Err(-5);
         }
+        // SAFETY: `pci` is a live `nv_rs_pci` adapter token owned by the deferred runtime hold,
+        // and `dma` is closed in `retire` or `retire_removed` before the device is torn down.
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
             Ok(backing) => backing,
@@ -927,6 +996,7 @@ impl RuntimeFlush {
             return Err(-5);
         }
         if !self.master_was_on {
+            // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
             let error = unsafe { nv_rs_pci_bus_master(pci, true) };
             if error != 0 {
                 return Err(error);
@@ -936,6 +1006,7 @@ impl RuntimeFlush {
     }
 
     fn disable_bus_master(pci: *mut c_void) -> i32 {
+        // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
         let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
         #[cfg(all(test, not(nv_rs_edu_guest)))]
         if rc == 0 && take_fail_bus_master_disable_after_clear() {
@@ -958,6 +1029,8 @@ impl RuntimeFlush {
                 return Err(-5);
             }
             if self.master_was_on {
+                // SAFETY: `pci` is a live `nv_rs_pci` adapter token and bus mastering is re-enabled
+                // only after the flush address register has been restored.
                 let error = unsafe { nv_rs_pci_bus_master(pci, true) };
                 if error != 0 {
                     return Err(error);
@@ -1070,11 +1143,21 @@ impl bar1_setup::Io for PraminBar1Io<'_> {
     }
 
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
-        self.write_words(offset, bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes))
+        self.write_words(
+            offset,
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| nv_rs_core::le::idx::u32(word, 0)),
+        )
     }
 
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
-        self.write_words(offset, core::iter::repeat_n(u32::from_le_bytes([value; 4]), (bytes / 4) as usize))
+        self.write_words(
+            offset,
+            core::iter::repeat_n(splat_u32(value), (bytes / 4) as usize),
+        )
     }
 
     fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {
@@ -1104,6 +1187,52 @@ impl bar1_setup::Io for PraminBar1Io<'_> {
     fn bind_timeout_check(&mut self) -> NvStatus {
         bar2_setup::Io::timeout_check(self, bar2_setup::Wait::Bind)
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn replay_deferred_unload_steps<F>(
+    fifo_pending: &mut Option<F>,
+    post_unload_pending: &mut Option<bool>,
+    run_fifo: impl FnOnce(&mut F) -> Result<(), i32>,
+    run_post: impl FnOnce(bool) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if let Some(fifo) = fifo_pending.as_mut() {
+        run_fifo(fifo)?;
+        *fifo_pending = None;
+    }
+    if let Some(skip_reset) = *post_unload_pending {
+        run_post(skip_reset)?;
+        *post_unload_pending = None;
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retire_engine_and_bar2(
+    deferred_fifo_unload: &mut Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: &mut Option<bool>,
+    bar2_disable_pending: &mut bool,
+    space: &mut Space,
+    io: &mut PraminBar1Io<'_>,
+    retire_engine: impl FnOnce() -> bool,
+) -> Result<(), i32> {
+    if !retire_engine() {
+        return Err(-16);
+    }
+    let pci = io.pci;
+    replay_deferred_unload_steps(
+        deferred_fifo_unload,
+        deferred_post_unload_skip_reset,
+        |fifo| fifo.run_on_pci(pci),
+        |skip| crate::pmu_bringup::run_post_unload_on_pci(pci, skip),
+    )?;
+    if *bar2_disable_pending {
+        bar2_setup::unbind_checked(io).map_err(|_| -5)?;
+        *bar2_disable_pending = false;
+    }
+    space
+        .release_failed_init_levels_after_bar2_retirement(io)
+        .map_err(|_| -5)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1157,12 +1286,15 @@ pub(crate) fn run_runtime_hold(
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
+    on_active: &dyn Fn(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
 ) -> Result<(), RuntimeHoldError> {
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
+    // SAFETY: `pci` is a live `nv_rs_pci` adapter token owned by `guard`, and `&mut aperture`
+    // is a valid aligned `u64` out-parameter.
     if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } != 0 || aperture == 0 {
         return Err(RuntimeHoldError::Startup(-19));
     }
@@ -1192,6 +1324,8 @@ pub(crate) fn run_runtime_hold(
     if inputs.is_err() {
         return Err(RuntimeHoldError::Startup(-5));
     }
+    // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and the reserved slot is
+    // paired with `complete_runtime_bar1` before returning.
     let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
     let initialized = space.instance_block_zero_checked(&mut io, plan)
         .and_then(|()| space.init_checked(&mut io, plan));
@@ -1200,7 +1334,7 @@ pub(crate) fn run_runtime_hold(
             computed.usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window_live(clamped_vram);
         let use_dynamic =
             nv_rs_core::mmu::bar1_dynamic::should_use_dynamic_bar1(aperture, video_last);
         // When PCI BAR1 is smaller than usable VRAM (Quadro GV100 256 MiB / 32 GiB, TITAN V
@@ -1233,6 +1367,8 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
+        // and activation acquires the node lock in that order.
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
@@ -1246,23 +1382,44 @@ pub(crate) fn run_runtime_hold(
                 plan,
             )
         };
-        let startup = startup.and_then(|()| unsafe {
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break Ok(()),
-                    error if error < 0 => break Err(error),
-                    1 => {
-                        let ok = on_gr_reset(io.registers);
-                        nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+        // The first wait below lets the opener go on.
+        let startup = if startup.is_ok() && !on_active(io.registers) {
+            Err(-5)
+        } else {
+            startup
+        };
+        let startup = startup.and_then(|mut limits| {
+            // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and `cfg` is a valid
+            // 4-element `[u32; 4]` out-buffer for `nv_rs_runtime_hshub_get_args`.
+            // Only this worker holds the limits, and the owner joins it before restarting.
+            unsafe {
+                loop {
+                    let event = nv_rs_runtime_park_wait(pci);
+                    if event > 0
+                        && let Some(limits) = limits.take()
+                    {
+                        nv_rs_hwmon_publish_gv100_thermal_limits(
+                            pci, limits.max_mc, limits.crit_mc, limits.thermal1_sets_max,
+                        );
                     }
-                    3 => {
-                        let mut cfg = [0u32; 4];
-                        nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
-                        let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
-                        nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
-                    }
-                    _ => {
-                        on_tick(io.registers);
+                    match event {
+                        0 => break Ok(()),
+                        error if error < 0 => break Err(error),
+                        1 => {
+                            let ok = on_gr_reset(io.registers);
+                            nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                            #[cfg(not(nv_rs_edu_guest))]
+                            crate::rmapi_engine::notify_gr_reset_complete(pci);
+                        }
+                        3 => {
+                            let mut cfg = [0u32; 4];
+                            nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
+                            let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
+                            nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
+                        }
+                        _ => {
+                            on_tick(io.registers);
+                        }
                     }
                 }
             }
@@ -1274,6 +1431,8 @@ pub(crate) fn run_runtime_hold(
     };
     let mut io = Bar1Io { pages: None, ..io };
     let retirement = if started {
+        // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard` and `activate_runtime`
+        // previously started runtime state on it.
         unsafe { crate::rmapi_node::deactivate_runtime(pci) }
     } else {
         Ok(())
@@ -1281,8 +1440,15 @@ pub(crate) fn run_runtime_hold(
     let cleanup = retirement.and_then(|()| {
         release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
     });
-    let slots = clear_runtime_bar2_slots(&mut io, plan);
-    let slots = slots.and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io));
+    // Leave BAR2 slot PTEs and failed-init levels untouched when RMAPI refused engine
+    // retirement; `bar2_disable_pending = true` below defers BAR2 unbind + level release
+    // to `finish_deferred_runtime_hold` once engine teardown can proceed safely.
+    let slots = if retirement.is_ok() {
+        clear_runtime_bar2_slots(&mut io, plan)
+            .and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io))
+    } else {
+        Ok(())
+    };
     for i in 0..POOL {
         state.pool.pages[i] = io.pool.pages[i];
         state.pool.used[i] = io.pool.used[i];
@@ -1292,6 +1458,7 @@ pub(crate) fn run_runtime_hold(
         cleanup,
         slots,
         slot,
+        retirement.is_ok(),
         |error| io.note(NOTE_RUNTIME_DEACTIVATE, error as u32),
         |status| io.note(NOTE_DESTROY, failure(status)),
     );
@@ -1301,6 +1468,8 @@ pub(crate) fn run_runtime_hold(
     } else {
         None
     };
+    // SAFETY: `slot` was reserved by `reserve_runtime_bar1` above and `deferred` (if any) owns
+    // the initialized `DeferredRuntimeHold` for deferred retirement.
     unsafe { crate::rmapi_node::complete_runtime_bar1(slot, deferred) };
     result
 }
@@ -1311,6 +1480,7 @@ fn compose_runtime_hold_result(
     cleanup: Result<(), i32>,
     slots: Result<(), NvStatus>,
     slot: usize,
+    engine_retired: bool,
     mut on_cleanup_err: impl FnMut(i32),
     mut on_slots_err: impl FnMut(NvStatus),
 ) -> Result<(), RuntimeHoldError> {
@@ -1319,11 +1489,21 @@ fn compose_runtime_hold_result(
         if let Err(status) = slots {
             on_slots_err(status);
         }
-        return Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot }));
+        return Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup,
+            error,
+            slot,
+            engine_retired,
+        }));
     }
     if let Err(status) = slots {
         on_slots_err(status);
-        return Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error: -5, slot }));
+        return Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup,
+            error: -5,
+            slot,
+            engine_retired,
+        }));
     }
     startup.map_err(RuntimeHoldError::Startup)
 }
@@ -1437,6 +1617,9 @@ mod runtime_hold_tests {
         fn fixture_vram_disable();
         fn fixture_vram_window_value() -> u32;
         fn fixture_vram_word(physical: u64) -> u32;
+        fn fixture_tlb_config(fail: bool, busy: bool);
+        fn fixture_tlb_set_ack(ack: u32);
+        fn fixture_tlb_disable();
     }
 
     #[test]
@@ -1449,12 +1632,18 @@ mod runtime_hold_tests {
             Ok(()),
             Err(bar2_setup::TIMEOUT),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
         assert!(matches!(
             res,
-            Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup: Ok(()), error: -5, slot: 0 }))
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Ok(()),
+                error: -5,
+                slot: 0,
+                engine_retired: true,
+            }))
         ));
         assert_eq!(cleanup_note, None);
         assert_eq!(slots_note, Some(failure(bar2_setup::TIMEOUT)));
@@ -1468,6 +1657,7 @@ mod runtime_hold_tests {
             Ok(()),
             Ok(()),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
@@ -1484,15 +1674,46 @@ mod runtime_hold_tests {
             Ok(()),
             Err(NvStatus::INVALID_ARGUMENT),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
         assert!(matches!(
             res,
-            Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup: Err(-19), error: -5, slot: 0 }))
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Err(-19),
+                error: -5,
+                slot: 0,
+                engine_retired: true,
+            }))
         ));
         assert_eq!(cleanup_note, None);
         assert_eq!(slots_note, Some(failure(NvStatus::INVALID_ARGUMENT)));
+
+        // Case 4: Engine retirement refused -> preserves `engine_retired = false` so outer
+        // BAR2 teardown defers hardware unbind until engine teardown succeeds.
+        let mut cleanup_note = None;
+        let mut slots_note = None;
+        let res = compose_runtime_hold_result(
+            Ok(()),
+            Err(-16),
+            Ok(()),
+            2,
+            false,
+            |err| cleanup_note = Some(err),
+            |st| slots_note = Some(failure(st)),
+        );
+        assert!(matches!(
+            res,
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Ok(()),
+                error: -16,
+                slot: 2,
+                engine_retired: false,
+            }))
+        ));
+        assert_eq!(cleanup_note, Some(-16));
+        assert_eq!(slots_note, None);
     }
 
     #[test]
@@ -1540,12 +1761,6 @@ mod runtime_hold_tests {
     #[test]
     fn runtime_bar1_mmio_refuses_rejected_invalidate_acknowledgements() {
         use crate::gpu::{GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver};
-
-        unsafe extern "C" {
-            fn fixture_tlb_config(fail: bool, busy: bool);
-            fn fixture_tlb_set_ack(ack: u32);
-            fn fixture_tlb_disable();
-        }
 
         unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
             unsafe { fixture_fault_size_lock() }
@@ -1721,7 +1936,7 @@ mod runtime_hold_tests {
         io.invalidate_stalled = false;
         let result = release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io);
         assert!(matches!(
-            compose_runtime_hold_result(Ok(()), result.map_err(|_| -5), Ok(()), 0, |_| {}, |_| {}),
+            compose_runtime_hold_result(Ok(()), result.map_err(|_| -5), Ok(()), 0, true, |_| {}, |_| {}),
             Err(RuntimeHoldError::Retirement(_))
         ));
         let root = state.space.root();
@@ -1747,5 +1962,95 @@ mod runtime_hold_tests {
         );
         assert!(state.space.root().is_none());
         assert!(!state.space.is_bound());
+    }
+
+    #[test]
+    fn deferred_fifo_and_post_unload_replay_once_in_order_after_engine_retirement() {
+        let mut fifo_pending = Some(42u32);
+        let mut post_pending = Some(false);
+        let mut fifo_calls = 0u32;
+        let mut post_calls = 0u32;
+
+        // Transient FIFO unload error: leaves both pending and skips `post_unload`.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Err(-5)
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (1, 0));
+        assert!(fifo_pending.is_some());
+        assert_eq!(post_pending, Some(false));
+
+        // FIFO unload succeeds, `post_unload` fails transiently: clears FIFO unload so it
+        // will not re-run while retaining `post_unload` for the next retry.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |tag| {
+                    assert_eq!(*tag, 42);
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Err(-5)
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 1));
+        assert!(fifo_pending.is_none());
+        assert_eq!(post_pending, Some(false));
+
+        // Next retry skips already-completed FIFO unload and completes `post_unload` once.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
+        assert!(fifo_pending.is_none());
+        assert!(post_pending.is_none());
+
+        // Further calls are no-ops: neither FIFO unload nor `post_unload` executes twice.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
     }
 }
