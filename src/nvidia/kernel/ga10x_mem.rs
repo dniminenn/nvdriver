@@ -3012,6 +3012,28 @@ impl Ga10xMem {
         }
     }
 
+    /// The PTE kind `va` is mapped with in an MMU v2 space, from its 2 MiB, 64 KiB or 4 KiB entry; `None` when
+    /// unmapped, and for MMU v3, whose entries have no comptagline to keep whole.
+    #[inline(never)]
+    pub fn leaf_kind(&self, root: u64, va: u64) -> Option<u8> {
+        if self.v3 {
+            return None;
+        }
+        let pd0 = self.find_pd0(root, va)?;
+        let slot_off = ((va >> 21) & 0xff) * 16;
+        let table = |pde: u64| ((pde >> 1) & 3 != 0).then_some(((pde >> 8) & ((1 << 46) - 1)) << 12);
+        let low = self.rd64(pd0 + slot_off);
+        let mut entry = low;
+        if (low & 1) == 0 {
+            entry = table(low).map_or(0, |big_pt| self.rd64(big_pt + ((va >> 16) & 0x1f) * 8));
+            if (entry & 1) == 0 {
+                entry = table(self.rd64(pd0 + slot_off + 8))
+                    .map_or(0, |small_pt| self.rd64(small_pt + ((va >> 12) & 0x1ff) * 8));
+            }
+        }
+        ((entry & 1) != 0).then_some((entry >> 56) as u8)
+    }
+
     /// Writes `count` valid video PTEs of one page size at `pt[start_idx..]` from `entry` (every bit but
     /// the address). A compressible kind carries a comptagline per page, so those are written one by one.
     #[inline(never)]
@@ -3845,7 +3867,8 @@ impl Ga10xMem {
     }
 
     /// Splits the 2 MiB leaf or 64 KiB entry that `end`, the end of an MMU v2 range to unmap, cuts through. The
-    /// translations stay the same. `keep_sparse`: a sparse 64 KiB entry stays whole.
+    /// translations stay the same. `keep_sparse`: a sparse 64 KiB entry stays whole. `EINVAL`, with nothing changed,
+    /// when `end` is inside a 64 KiB page of a compressible kind: such a page has no 4 KiB entries.
     /// `seen`: a slot's PD0 entry address and words the caller has read and not written since. Returns the PD0 entry
     /// address of the end's slot when it wrote that slot, and when it did not, what it read of it ([`EndSlotWords`]).
     #[inline(never)]
@@ -3878,7 +3901,12 @@ impl Ga10xMem {
             cut = (value & 1) != 0 || (value == SPARSE_PTE && !keep_sparse);
         }
         if cut {
-            self.prepare_small_pt_with_pd0(root, pd0, end, pt_idx, 1)?;
+            if (low & 1) != 0 && is_turing_compressible_kind((low >> 56) as u8) && pt_idx & 0xf == 0 {
+                // A compressible leaf is cut into 64 KiB entries, each with its comptagline, never into 4 KiB ones.
+                self.demote_2m_to_64k(root, pd0, entry - pd0)?;
+            } else {
+                self.prepare_small_pt_with_pd0(root, pd0, end, pt_idx, 1)?;
+            }
             return Ok((Some(entry), None));
         }
         Ok((None, Some(EndSlotWords { entry, low, big })))
@@ -3982,6 +4010,19 @@ impl Ga10xMem {
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
+                    } else if is_turing_compressible_kind((low >> 56) as u8)
+                        && (pt_idx | chunk) & 0xf == 0
+                    {
+                        // A compressible leaf splits into 64 KiB entries, each with its comptagline. The end's
+                        // slot is split already ([`Self::split_unmap_end`]), so only the first slot comes here.
+                        let big_pt = self.demote_2m_to_64k(root, pd0, slot_off)?;
+                        for bi in pt_idx >> 4..(pt_idx + chunk) >> 4 {
+                            self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
+                        }
+                        if (high >> 1) & 3 != 0 {
+                            let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
+                            self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
+                        }
                     } else {
                         let small_pt = self.demote_2m_to_4k(root, pd0, slot_off)?;
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
