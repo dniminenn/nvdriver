@@ -30020,13 +30020,15 @@ mod tests {
                     ),
                     status::OK.0
                 );
-                assert_eq!(
-                    nv_rs_uvm_iface_get_external_alloc_ptes(
-                        vas, duped, 0, 0x1000, 0, 0, format_type, 0x1000, &mut pte, 8, &mut written, &mut remaining,
-                    ),
-                    status::OK.0
+                let st = nv_rs_uvm_iface_get_external_alloc_ptes(
+                    vas, duped, 0, 0x1000, 0, 0, format_type, 0x1000, &mut pte, 8, &mut written, &mut remaining,
                 );
                 assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
+                if st == status::NOT_SUPPORTED.0 {
+                    assert_eq!((written, pte), (0, 0));
+                    return None;
+                }
+                assert_eq!(st, status::OK.0);
             }
             assert_eq!((written, pte & 1), (1, 1));
             let mapped_kind = (pte >> 56) as u8;

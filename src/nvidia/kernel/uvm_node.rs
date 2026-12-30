@@ -16737,10 +16737,11 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             page_trees.push(tree);
             let memory = RmUserObject { control_fd: -1, client, object, kernel_pin: false };
-            assert_eq!(
-                KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
-                Ok(status::OK)
-            );
+            match KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs) {
+                Ok(status::OK) => {}
+                Ok(status::NOT_SUPPORTED) => return None,
+                other => panic!("{other:?}"),
+            }
             let tree = find_tree_mut(token).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             let pte = tree.read64(tree.find_child(p0, i0).unwrap(), 0).unwrap();

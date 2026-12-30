@@ -14873,7 +14873,8 @@ impl Drop for TestRmapiNode {
 }
 
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle, format_type)` maps the object there and returns the
-/// PTE kind it wrote, `None` for an empty entry. `target` is in turn a GB20x, a TU104 and a GPU before Turing; the
+/// PTE kind it wrote, `None` for an empty entry and for a mapping refused with `NV_ERR_NOT_SUPPORTED`. `target` is in
+/// turn a GB20x, a TU104 and a GPU before Turing; the
 /// memory is its own, a TU104's or that of a Volta with GPU id 0. What the path makes of the Volta's kinds:
 /// `block_linear` of 0xfe on the TU104, `depth` of 0x11 (S8Z24) on the GB20x.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -14995,6 +14996,9 @@ pub(crate) fn check_uvm_kinds(
         (VOLTA, system(0x11), Some(0x11)),
         (VOLTA, system(0xfe), Some(block_linear)),
         (target, video(1), Some(1)),
+        // compressible video memory is not mapped with MMU version 2 entries (stock divergence SD-1237)
+        (target, video(0x08), None),
+        (target, video(0x0b), None),
     ];
     let before_turing = [
         (TURING, system(6), Some(0)),
