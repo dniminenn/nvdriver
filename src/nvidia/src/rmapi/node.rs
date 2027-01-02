@@ -3546,8 +3546,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        // `os_desc_mem.c`: memory the CPU may only read, or that is device read-only, is read-only to the GPU
-                        read_only || !writable || plan.mem.device_read_only,
+                        read_only || plan.mem.user_pages_read_only(writable),
                         volatile,
                         plan.dma_sparse,
                     )

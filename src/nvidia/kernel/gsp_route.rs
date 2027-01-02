@@ -8079,8 +8079,7 @@ fn map_dma_ga10x(
                     va + (mapped_pages << 12),
                     dmas,
                     kind,
-                    // `os_desc_mem.c`: memory the CPU may only read, or that is device read-only, is read-only to the GPU
-                    read_only || access_ro || !writable || mem.device_read_only,
+                    read_only || access_ro || mem.user_pages_read_only(writable),
                     volatile,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);

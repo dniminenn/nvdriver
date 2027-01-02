@@ -4951,7 +4951,7 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
         "let eff_ro = read_only || shared || access_ro || ",
         "node.classes.rusd.is_buffer(mem.gpu, pages);"
     )));
-    assert!(map.contains("read_only || access_ro || !writable || mem.device_read_only,"));
+    assert!(map.contains("read_only || access_ro || mem.user_pages_read_only(writable),"));
     for caller in ["exec_mm_map", "post_map_memory_dma"] {
         let body = fn_body(route, caller);
         assert!(body.contains("prepare_ga10x_dma_map(") && body.contains("map_dma_ga10x("));
